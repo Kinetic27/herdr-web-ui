@@ -22,6 +22,16 @@ closeSync(log);
 process.exit(await child.exited);
 `;
 
+// WScript is a GUI host: hide the first console process, not just the Herdr child it starts.
+// Run expands environment references once. Keep the whole command in a process-local variable
+// so literal percent signs in its paths are not interpreted a second time.
+const hiddenLauncher = String.raw`
+var shell = new ActiveXObject("WScript.Shell");
+var environment = shell.Environment("PROCESS");
+environment("OVIS_HERDR_START_COMMAND") = command;
+WScript.Quit(shell.Run("%OVIS_HERDR_START_COMMAND%", 0, true));
+`;
+
 const interactiveScript = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -46,6 +56,12 @@ try {
   [IO.File]::WriteAllText($data, $payloadText, (New-Object Text.UTF8Encoding $false))
   $launcher = Join-Path $directory 'start.ts'
   [IO.File]::WriteAllText($launcher, [string]$payload.launcher, (New-Object Text.UTF8Encoding $false))
+  $hidden = Join-Path $directory 'start.js'
+  # Only paths and the compiled entry name enter this script; credentials stay in launch.json.
+  $command = '"' + $payload.bun + '" ' + [string]$payload.prefix + '"' + $launcher + '"'
+  $literal = (ConvertTo-Json -InputObject $command -Compress).Replace([string][char]0x2028, '\u2028').Replace([string][char]0x2029, '\u2029')
+  # WSH reads legacy JScript, not Bun's UTF-8 TypeScript: include a UTF-16LE BOM.
+  [IO.File]::WriteAllText($hidden, ('var command = ' + $literal + ';' + [string]$payload.hiddenLauncher), [Text.Encoding]::Unicode)
   $scheduler = New-Object -ComObject Schedule.Service
   $scheduler.Connect()
   $folder = $scheduler.GetFolder('\')
@@ -60,9 +76,8 @@ try {
   $task.Settings.StopIfGoingOnBatteries = $false
   $action = $task.Actions.Create(0)
   # Only the private launcher's path enters the task definition, never its environment.
-  $action.Path = $payload.bun
-  # the compiled binary runs the launcher through an entry of its own (launcherAction); from source the prefix is absent
-  $action.Arguments = [string]$payload.prefix + '"' + $launcher + '"'
+  $action.Path = Join-Path ([Environment]::GetFolderPath('System')) 'wscript.exe'
+  $action.Arguments = '//B //NoLogo //E:JScript "' + $hidden + '"'
   $registered = $folder.RegisterTaskDefinition($taskName, $task, 2, $sid.Value, $null, 3)
   try { $running = $registered.Run($null) }
   catch {
@@ -102,7 +117,7 @@ export async function startInteractiveWindowsHerdr(exe: string, args: string[], 
   // PowerShell's .NET writes can reject the legacy registry junction as an untrusted mount point.
   const directory = realpathSync(dirname(log));
   const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(interactiveScript, "utf16le").toString("base64")], { stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true });
-  child.stdin.write(JSON.stringify({ exe, args, log, directory, cwd: homedir(), env: process.env, ...launcherAction(), launcher: desktopLauncher }));
+  child.stdin.write(JSON.stringify({ exe, args, log, directory, cwd: homedir(), env: process.env, ...launcherAction(), launcher: desktopLauncher, hiddenLauncher }));
   child.stdin.end();
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   if (code !== 0) throw new Error(`herdr could not be started in the Windows desktop session: ${stderr.trim()}`);
