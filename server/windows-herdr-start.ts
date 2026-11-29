@@ -74,32 +74,44 @@ try {
   $task.Settings.Priority = 4
   $task.Settings.DisallowStartIfOnBatteries = $false
   $task.Settings.StopIfGoingOnBatteries = $false
-  $action = $task.Actions.Create(0)
   # Only the private launcher's path enters the task definition, never its environment.
-  $action.Path = Join-Path ([Environment]::GetFolderPath('System')) 'wscript.exe'
-  $action.Arguments = '//B //NoLogo //E:JScript "' + $hidden + '"'
-  $registered = $folder.RegisterTaskDefinition($taskName, $task, 2, $sid.Value, $null, 3)
-  try { $running = $registered.Run($null) }
-  catch {
-    $exception = $_.Exception
-    while ($null -ne $exception.InnerException) { $exception = $exception.InnerException }
-    if ($exception.HResult -eq -2147216608) { Write-Output 'waiting_login'; exit 0 } # SCHED_E_USER_NOT_LOGGED_ON
-    throw
-  }
-  $deadline = [DateTime]::UtcNow.AddSeconds(30)
-  while ([IO.Directory]::Exists($directory)) {
-    if ($running.State -ne 2 -and $running.State -ne 4) {
-      # A signed-out user's fresh task can stay Ready/never-run without Run throwing an error.
-      if ($registered.State -eq 3 -and $registered.LastTaskResult -eq 267011) { Write-Output 'waiting_login'; exit 0 } # SCHED_S_TASK_HAS_NOT_RUN
-      throw 'The interactive herdr launcher exited before reading its payload'
+  $direct = @{ Path = [string]$payload.bun; Arguments = [string]$payload.prefix + '"' + $launcher + '"' }
+  $wscript = Join-Path ([Environment]::GetFolderPath('System')) 'wscript.exe'
+  # Windows Script Host can be turned off by policy or blocked (AppLocker): then the launcher runs directly, its
+  # console visible as before, rather than herdr not starting at all. A host turned off does not exit (it waits on
+  # its notice), so that setting is read first; a blocked one never starts, and the loop below moves on.
+  $wshOff = foreach ($hive in 'HKCU:', 'HKLM:') { (Get-ItemProperty -LiteralPath "$hive\Software\Microsoft\Windows Script Host\Settings" -Name Enabled -ErrorAction SilentlyContinue).Enabled }
+  $starts = @(if ((Test-Path -LiteralPath $wscript) -and -not (@($wshOff) -contains 0)) { @{ Path = $wscript; Arguments = '//B //NoLogo //E:JScript "' + $hidden + '"' } }) + @($direct)
+  foreach ($start in $starts) {
+    $task.Actions.Clear()
+    $action = $task.Actions.Create(0)
+    $action.Path = $start.Path
+    $action.Arguments = $start.Arguments
+    $registered = $folder.RegisterTaskDefinition($taskName, $task, 6, $sid.Value, $null, 3) # TASK_CREATE_OR_UPDATE: the second way reuses the name
+    try { $running = $registered.Run($null) }
+    catch {
+      $exception = $_.Exception
+      while ($null -ne $exception.InnerException) { $exception = $exception.InnerException }
+      if ($exception.HResult -eq -2147216608) { Write-Output 'waiting_login'; exit 0 } # SCHED_E_USER_NOT_LOGGED_ON
+      throw
     }
-    if ([DateTime]::UtcNow -ge $deadline) {
-      $running.Stop()
-      throw 'The interactive herdr launcher did not read its payload within 30 seconds'
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ([IO.Directory]::Exists($directory)) {
+      if ($running.State -ne 2 -and $running.State -ne 4) {
+        # A signed-out user's fresh task can stay Ready/never-run without Run throwing an error.
+        if ($registered.State -eq 3 -and $registered.LastTaskResult -eq 267011) { Write-Output 'waiting_login'; exit 0 } # SCHED_S_TASK_HAS_NOT_RUN
+        # The payload is still there: nothing started, so the next way may run it.
+        if ($start -ne $direct) { break }
+        throw 'The interactive herdr launcher exited before reading its payload'
+      }
+      if ([DateTime]::UtcNow -ge $deadline) {
+        $running.Stop()
+        throw 'The interactive herdr launcher did not read its payload within 30 seconds'
+      }
+      Start-Sleep -Milliseconds 100
     }
-    Start-Sleep -Milliseconds 100
+    if (-not [IO.Directory]::Exists($directory)) { Write-Output 'started'; exit 0 }
   }
-  Write-Output 'started'
 } finally {
   # Unregistering a task leaves its running action (and herdr) alive.
   try { if ($null -ne $registered) { $folder.DeleteTask($taskName, 0) } }

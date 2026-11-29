@@ -220,10 +220,10 @@ probeUser.close(); probeKernel.close();
       // The bridge-side launch call returned; the hidden launcher and child keep running independently.
       const result = await waiting.result;
       child = "running";
-      const console = JSON.parse(readFileSync(consolePath, "utf8")) as { flags: number; show: number; visible: boolean };
-      expect(console.flags & 1).toBe(1); // STARTF_USESHOWWINDOW
-      expect(console.show).toBe(0); // SW_HIDE on the Bun launcher itself
-      expect(console.visible).toBe(false);
+      const launcherConsole = JSON.parse(readFileSync(consolePath, "utf8")) as { flags: number; show: number; visible: boolean };
+      expect(launcherConsole.flags & 1).toBe(1); // STARTF_USESHOWWINDOW
+      expect(launcherConsole.show).toBe(0); // SW_HIDE on the Bun launcher itself
+      expect(launcherConsole.visible).toBe(false);
       expect(result.session).toBeGreaterThan(0);
       // NORMAL_PRIORITY_CLASS: herdr and all it starts inherit the launcher's class, below normal at a task's default
       expect(result.priority).toBe(0x20);
