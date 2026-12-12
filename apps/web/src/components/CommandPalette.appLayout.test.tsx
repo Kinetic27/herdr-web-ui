@@ -12,6 +12,7 @@ import { CommandPalette } from "./CommandPalette.tsx";
 const TUI = appLayoutOf({ version: "0.9.5", protocol: 22 });
 const APP_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core" });
 const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: true, move: true, arrange: true, worktrees: true } });
+const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: false, arrange: false, worktrees: false } });
 const workspace = (id: string, tabs: number): WorkspaceInfo =>
   ({ workspace_id: id, label: id, active_tab_id: `${id}:t1`, number: 1, tab_count: tabs, pane_count: tabs, focused: false, agent_status: "idle", worktree: null });
 const pane = (id: string, workspaceId: string, tabId: string): PaneInfo =>
@@ -202,5 +203,16 @@ describe("the command palette on a PC the Herdr app lays out", () => {
     const listed = await rows(named, "p1", ">");
     expect(listed).toContain("Rename tab");
     for (const row of LAYOUT_ROWS.filter((row) => row !== "Rename tab")) expect(listed).not.toContain(row);
+  });
+
+  it("lists only Rename tab where the app offers nothing but names: no split, zoom, move tab or Sort workspaces", async () => {
+    const listed = await rows(NAMES_ONLY_CORE, "p1", ">");
+    expect(listed).toContain("Rename tab");
+    for (const row of LAYOUT_ROWS.filter((row) => row !== "Rename tab")) expect(listed).not.toContain(row);
+    expect(listed).toContain("New workspace");
+    expect(listed).toContain("New tab");
+    // a one-pane tab lists no move out where the app moves none, and the order is the app's to sort
+    expect(await rows(NAMES_ONLY_CORE, "p3", ">move tab")).toEqual([]);
+    expect(await rows(NAMES_ONLY_CORE, "p1", ">sort workspaces", actionsOf(NAMES_ONLY_CORE, { sortWorkspacesByName: () => {} }), snapshot, true)).toEqual([]);
   });
 });

@@ -2,7 +2,7 @@
 
 In Settings > Runtime, the herdr-core row's button reads "Move…" on a PC whose Ovis serves herdr's
 TUI, has herdr-core, can switch its runtime (Linux and macOS, started by Ovis's launcher) and has no
-Herdr app installed (the app arranges a core in a document Ovis never writes). It opens "Move
+Herdr app installed (the app owns that core's pane layout). It opens "Move
 everything to herdr-core", which moves all of herdr's session or nothing. The plan there also offers
 "Switch the view only, without moving": the plain runtime switch, which leaves the work in herdr.
 Where no move is offered but the runtime can still switch, the row offers that plain switch as "Use this".

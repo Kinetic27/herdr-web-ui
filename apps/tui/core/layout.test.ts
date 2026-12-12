@@ -251,7 +251,7 @@ describe("the screen's layout writes", () => {
     core.docs.set(LAYOUT_DOC, { value: { schema: 1, spaces: [] }, version: 1 });
     const ours = screen(core);
     const arranging: [RunEffect["action"], Target, Partial<RunEffect>?][] = [
-      ["split_vertical", pane("t1")], ["rename_pane", pane("t1"), { name: "p" }], ["rename_tab", { kind: "tab", id: "t" }, { name: "x" }], ["zoom", pane("t1")],
+      ["split_vertical", pane("t1")], ["rename_pane", pane("t1"), { name: "p" }], ["zoom", pane("t1")],
       ["swap_pane_right", pane("t1")], ["resize_pane_right", pane("t1")], ["move_tab_next", { kind: "tab", id: "t" }], ["navigate_move_down", { kind: "workspace", id: "w" }],
       ["navigate_move_pane", pane("t1"), { name: "m", to: "v" }],
     ];
@@ -261,6 +261,48 @@ describe("the screen's layout writes", () => {
     await ours.run("close_pane", pane("t2"), { seen: [{ id: "t2", created: created(core, "t2") }] });
     expect([calls(core, "terminal.kill", "terminal.rm").map((call) => `${call.method} ${String(call.params["terminal"])}`), ours.notices().length, docSets(core).length])
       .toEqual([["terminal.kill t2", "terminal.rm t2"], arranging.length, 0]);
+  }, TEST_MS);
+
+  it("app-owned names: a workspace and a tab are renamed in the app's own shared document, panes answer app_owned", async () => {
+    const core = new FakeHcCore({ allowAppWrites: true });
+    place(core, { space: "w", spaceName: "work", tab: "t", tabName: "main" }, "one\r\n");
+    place(core, { space: "w", spaceName: "work", tab: "t", tabName: "main" }, "two\r\n");
+    place(core, { space: "v", spaceName: "docs", tab: "u", tabName: "notes" }, "three\r\n");
+    const raw = {
+      spaces: [
+        { id: "w", name: "work", folder: "/work", extra: { palette: "fictional-private" }, tabs: [
+          { id: "t", name: "main", nativeOpaque: { keep: true }, root: { type: "row", id: "r", children: [
+            { type: "block", id: "b1", content: { terminal: "t1" } },
+            { type: "block", id: "b2", hidden: true, content: { terminal: "t2" } },
+          ] } },
+        ] },
+        { id: "v", name: "docs", tabs: [{ id: "u", name: "notes", root: { type: "row", id: "r2", children: [{ type: "block", id: "b3", content: { terminal: "t3" } }] } }] },
+      ],
+      unmodeledRoot: { keep: true },
+    };
+    core.docs.set(LAYOUT_DOC, { value: structuredClone(raw), version: 1 });
+    const ours = screen(core);
+    await ours.run("rename_workspace", { kind: "workspace", id: "w" }, { name: "deploy" });
+    await ours.run("rename_tab", { kind: "tab", id: "t" }, { name: "build" });
+    // the raw field of that entry changes; every other field, unknown or hidden, and the app's tree come back as they were
+    const expected = structuredClone(raw);
+    expected.spaces[0]!.name = "deploy";
+    expected.spaces[0]!.tabs[0]!.name = "build";
+    expect([core.docs.get(LAYOUT_DOC), docSets(core).map((call) => call.params["name"]), ours.notices()])
+      .toEqual([{ value: expected, version: 3 }, [LAYOUT_DOC, LAYOUT_DOC], []]);
+    expect(calls(core, "terminal.label", "terminal.run", "terminal.kill")).toEqual([]);
+    // a pane's name stays a label Ovis cannot write here: the app arranges panes
+    await ours.run("rename_pane", pane("t1"), { name: "logs" });
+    expect([ours.notices(), core.docs.get(LAYOUT_DOC)]).toEqual([[{ code: "app_owned", action: "rename_pane" }], { value: expected, version: 3 }]);
+    // the snapshot shows the app's names, and none of its private content
+    const shown = await snapshotOf(core);
+    expect([shown.workspaces.map((workspace) => workspace.label), shown.tabs.map((tab) => tab.label)]).toEqual([["deploy", "docs"], ["build", "notes"]]);
+    expect(JSON.stringify(shown)).not.toContain("fictional-private");
+    expect(JSON.stringify(shown)).not.toContain("unmodeledRoot");
+    // a tab only the labels place is not made into a native entry: the app holds no name of it to change
+    place(core, { space: "w", spaceName: "work", tab: "z", tabName: "misc" }, "late\r\n");
+    await ours.run("rename_tab", { kind: "tab", id: "z" }, { name: "logs" });
+    expect([ours.notices().at(-1), core.docs.get(LAYOUT_DOC)]).toEqual([{ code: "layout_refused", action: "rename_tab", reason: "tab_not_found" }, { value: expected, version: 3 }]);
   }, TEST_MS);
 
   it("one write in flight; an answer that never came is not sent again; a precondition gone is calm", async () => {

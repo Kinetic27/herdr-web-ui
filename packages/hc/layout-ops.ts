@@ -1,7 +1,8 @@
 import type { LogoutWarning, PaneInfo, SessionSnapshot } from "../protocol/protocol.ts";
 import { type HcConnection, HcError, type HelloInfo } from "./connection.ts";
-import type { Terminal } from "./hc-api.generated.ts";
+import type { DocGetResult, Terminal } from "./hc-api.generated.ts";
 import { AdapterError } from "./errors.ts";
+import { renameAppLayout } from "./app-layout.ts";
 import { foreignLayout, leaves, neighbour, OVIS_LAYOUT_DOC, type OvisLayout, type PaneDirection, resizeLeaf, setRatio, type SplitDirection, splitLeaf, swapLeaves, type TabLayout } from "./layout-doc.ts";
 import { buildSnapshot, type CoreHost, type FirstTurn, type HcTerminal, keptLayout, LAYOUT_DOC, OTHER_WORKSPACE_ID, PANE_NAME_LABEL, SEEN_LABEL, type SessionOf, SPACE_LABEL, statusTimeSupported, TAB_LABEL, TAB_NAME_LABEL, WORKSPACE_NAME_LABEL } from "./snapshot.ts";
 import { labeledWorktree, WORKTREE_LABEL } from "./worktrees.ts";
@@ -265,8 +266,8 @@ export function moveLabels(place: NewTab | null, tabName: string): Record<string
   return { ...at, [TAB_NAME_LABEL]: tabName };
 }
 
-/** The core as a caller shows it, and whether Ovis keeps its layout (ownsLayout), from one read of the app's document. */
-export interface LayoutView { shown: SessionSnapshot; own: boolean }
+/** The core as shown and the exact native document/version from that read; the raw document stays internal. */
+export interface LayoutView { shown: SessionSnapshot; own: boolean; appDocument: DocGetResult }
 
 /** How a caller reads the core into a snapshot. */
 export interface ReadOptions {
@@ -316,7 +317,7 @@ export async function readCore(hc: Pick<HcConnection, "call" | "hello">, read: R
   // MachineScopedConnection also removes times when the remote core is too old.
   const timed = statusTimeSupported(hello.version);
   const shown = buildSnapshot(timed ? terminals : terminals.map(({ status_ms: _time, ...terminal }) => terminal), app.value, hello.version, read.firstTurn, ovis.value, read.sessionOf, read.host);
-  return { shown: warning ? { ...shown, logout_warning: warning } : shown, own: ownsLayout(app.value), terminals: list.terminals };
+  return { shown: warning ? { ...shown, logout_warning: warning } : shown, own: ownsLayout(app.value), appDocument: app, terminals: list.terminals };
 }
 
 /** What differs between the callers of a layout store. */
@@ -339,8 +340,8 @@ export interface NewShell { cwd?: string | undefined; env?: Record<string, strin
 type EndResult = { terminal: string; step: "removed" } | { terminal: string; step: "kill" | "rm"; error: unknown };
 
 /**
- * The one writer of Ovis's layout on a core: workspaces and tabs are shells hc starts and labels, names
- * are labels, and order, splits and zoom are one document (docs/herdr-core-layout.md). Each operation
+ * The layout writer on a core: owned names are labels, while native workspace/tab names are shared
+ * document fields. Owned order, splits and zoom stay in ovis-layout (docs/herdr-core-layout.md). Each operation
  * reads the core afresh, so whether Ovis keeps the layout is decided on every call, and throws an
  * AdapterError, in herdr's codes, for what it refuses.
  */
@@ -423,8 +424,8 @@ export class LayoutStore {
   /**
    * A new workspace: a shell hc starts, labeled with its space and tab as the Herdr app labels its own.
    * The app adopts it there (herdr-app apps/web/src/window.rs `reconcile`), and until then, or without the app,
-   * the snapshot groups it by those labels (snapshot.ts `groups`). Names live in the app's document,
-   * which Ovis never writes: a name given here is a label.
+   * the snapshot groups it by those labels (snapshot.ts `groups`). Creation names start as labels;
+   * once the native app owns the entry, rename edits its shared name field instead.
    */
   async createWorkspace({ name, cwd, env, labels }: NewShell & { name?: string | undefined }) {
     return this.startShell({ ...newShellLabels({ kind: "workspace", space: this.options.newId(), tab: this.options.newId(), name }), ...labels }, { cwd, env });
@@ -467,11 +468,14 @@ export class LayoutStore {
     await this.end(this.endsOf((await this.options.snapshot()).shown, target));
   }
 
-  /** Labels a name (renamePlan). Other terminals holds terminals no workspace made: it has no name to change. */
+  /** Own names are labels; native workspace/tab names are narrow versioned edits of the shared document. */
   async rename(target: RenameTarget): Promise<void> {
     if ("workspace" in target && target.workspace === OTHER_WORKSPACE_ID) throw new AdapterError("unsupported", "Other terminals holds terminals no workspace made: it has no name to change");
-    const plan = renamePlan(await this.ownLayout(), target);
-    await this.label(plan.addresses, plan.labels);
+    const view = await this.options.snapshot();
+    if (!view.own && "pane" in target) throw new AdapterError("unsupported", "the Herdr app arranges this core's workspaces, tabs and panes");
+    const plan = renamePlan(view.shown, target);
+    if (view.own) await this.label(plan.addresses, plan.labels);
+    else if (!("pane" in target)) await renameAppLayout(this.hc, view.appDocument, target);
   }
 
   /**

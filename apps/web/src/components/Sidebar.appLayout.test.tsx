@@ -21,6 +21,7 @@ import { Sidebar } from "./Sidebar.tsx";
 const TUI = appLayoutOf({ version: "0.9.5", protocol: 22 });
 const APP_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core" });
 const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: true, move: true, arrange: true, worktrees: true } });
+const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: false, arrange: false, worktrees: false } });
 
 const worktree = (linked: boolean) => ({ is_linked_worktree: linked, repo_key: "r", repo_name: "r", checkout_path: "/test-project" }) as WorkspaceInfo["worktree"];
 const workspace = (id: string, tree: WorkspaceInfo["worktree"] = null): WorkspaceInfo =>
@@ -181,6 +182,43 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
     await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), OVIS_CORE);
     expect(await menuOf("root")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close", "new-worktree", "open-worktree", "fold"]);
     expect(await menuOf("child")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close", "delete-worktree"]);
+  });
+
+  it("names a core PC's workspace and agent tab where the app offers only names, and offers no move, worktree or delete", async () => {
+    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
+    try {
+      const named: SessionSnapshot = {
+        protocol: 22, version: "test", layouts: [], agents: [],
+        workspaces: [workspace("root", worktree(false)), workspace("child", worktree(true))],
+        tabs: [
+          { tab_id: "root:t", workspace_id: "root", label: "", number: 1, pane_count: 1, focused: true, agent_status: "idle" },
+          { tab_id: "child:t", workspace_id: "child", label: "", number: 1, pane_count: 1, focused: false, agent_status: "idle" },
+        ],
+        panes: [
+          { pane_id: "root:p", workspace_id: "root", tab_id: "root:t", terminal_id: "root:term", revision: 1, focused: true, agent: "claude", agent_status: "idle", label: "Fix login" },
+          { pane_id: "child:p", workspace_id: "child", tab_id: "child:t", terminal_id: "child:term", revision: 1, focused: false, agent_status: "idle" },
+        ],
+      };
+      await draw(named, NAMES_ONLY_CORE, true, { selectedPaneId: "root:p" });
+      // the row's own order and New tab stay, the worktree actions do not: Ovis starts none where the app arranges them
+      expect(await menuOf("root")).toEqual(["pin-workspace", "new-tab", "rename-workspace", "session-history", "close", "fold"]);
+      expect(await menuOf("child")).toEqual(["pin-workspace", "new-tab", "rename-workspace", "session-history", "close"]);
+
+      // the row's rename opens over the workspace's own name
+      await page.render(null);
+      await draw(named, NAMES_ONLY_CORE, true, { selectedPaneId: "root:p" });
+      await menuOf("root");
+      await pressMenu("rename-workspace");
+      expect(page.one<HTMLInputElement>('[class="input workspace-rename-input"]').value).toBe("root");
+
+      // an agent's row renames its tab, as the tab strip does, with no cross-workspace move
+      await page.render(null);
+      await draw(named, NAMES_ONLY_CORE, true, { selectedPaneId: "root:p" });
+      expect(await menuOf("Fix login")).toEqual(["new-agent-tab", "rename-tab", "close-tab"]);
+    } finally {
+      fetch.mockRestore();
+    }
   });
 
   it("offers no rename for a core's Other terminals, which has no name to change (#2806)", async () => {

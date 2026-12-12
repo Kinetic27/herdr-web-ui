@@ -13,6 +13,7 @@ import { paneDrag } from "../lib/paneDrag.ts";
 const TUI = appLayoutOf({ version: "0.9.5", protocol: 22 });
 const APP_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core" });
 const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: true, move: true, arrange: true, worktrees: true } });
+const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: false, arrange: false, worktrees: false } });
 
 const workspace = (id: string, tabs: number): WorkspaceInfo =>
   ({ workspace_id: id, label: id, active_tab_id: `${id}:t1`, number: 1, tab_count: tabs, pane_count: tabs, focused: false, agent_status: "idle", worktree: null });
@@ -179,6 +180,35 @@ describe("the tab strip on a PC the Herdr app lays out", () => {
       expect(await menuOf()).toEqual(["move-right", "move-workspace", "new-agent-tab", "rename-tab", "close-tab"]);
       await keyDown("F2");
       expect(renameFields()).toBe(1);
+    });
+  });
+
+  it("renames a core PC's tab where the app lets only names be edited, with no reorder and no move out", async () => {
+    await withFetch(async () => {
+      await draw(NAMES_ONLY_CORE);
+
+      // the order is the app's: the strip offers no move keys and a drag draws no insertion line
+      expect(tab().getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
+      await keyDown("ArrowRight", { altKey: true, shiftKey: true });
+      expect(strip().getAttribute("aria-busy")).toBe("false");
+      await act(async () => {
+        pointer(tab(), "pointerdown", { pointerType: "mouse", button: 0, ctrlKey: false, isPrimary: true, pointerId: 1, clientX: 40, clientY: 5 });
+        pointer(tab(), "pointermove", { pointerId: 1, clientX: 120, clientY: 5 });
+      });
+      expect(page.container.querySelectorAll('[class*="is-dragging"]')).toHaveLength(0);
+      await act(async () => { pointer(tab(), "pointerup", { pointerId: 1, clientX: 120, clientY: 5 }); });
+
+      // the name itself is what the app's document holds, so F2 and the field save it
+      await keyDown("F2");
+      expect(renameFields()).toBe(1);
+      await page.type(input(), "release notes");
+      await renameKey("Enter");
+      expect(renameFields()).toBe(0);
+      expect(requested).toEqual(["/api/tab/rename"]);
+
+      // the menu keeps only what herdr-core answers: no Move tab left/right, no Move to workspace
+      expect(await menuOf()).toEqual(["new-agent-tab", "rename-tab", "close-tab"]);
+      expect(menuButtons().find((item) => item.getAttribute("data-item") === "rename-tab")?.getAttribute("aria-disabled")).toBeNull();
     });
   });
 

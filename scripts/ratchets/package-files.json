@@ -1,6 +1,7 @@
 {
   "packages/hc": [
     "packages/hc/agent-identity.ts",
+    "packages/hc/app-layout.ts",
     "packages/hc/config-file.ts",
     "packages/hc/connection.ts",
     "packages/hc/core-model.ts",

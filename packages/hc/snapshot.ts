@@ -24,7 +24,7 @@ export const LAYOUT_DOC = "herdr-app";
 /** The labels the Herdr app groups its terminals by (herdr-app apps/web/src/window.rs): a terminal it has not placed is adopted there. */
 export const SPACE_LABEL = "herdr.space";
 export const TAB_LABEL = "herdr.tab";
-/** The names a person gave a workspace or tab Ovis made: names live in the app's document, which Ovis never writes. */
+/** Names for label-owned workspaces/tabs; native-managed names live in the shared app document. */
 export const WORKSPACE_NAME_LABEL = "ovis.workspace";
 export const TAB_NAME_LABEL = "ovis.tab";
 export const PANE_NAME_LABEL = "ovis.pane";

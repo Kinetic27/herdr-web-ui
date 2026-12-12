@@ -15,6 +15,7 @@ import { PaneCanvas } from "./PaneCanvas.tsx";
 const TUI = appLayoutOf({ version: "0.9.5", protocol: 22 });
 const APP_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core" });
 const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: true, move: true, arrange: true, worktrees: true } });
+const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: false, arrange: false, worktrees: false } });
 
 const pane = (id: string, label?: string): HerdrPane =>
   ({ pane_id: id, workspace_id: "w1", tab_id: "t1", terminal_id: `${id}:term`, revision: 1, focused: id === "p1", agent_status: "idle", label }) as HerdrPane;
@@ -203,6 +204,25 @@ describe("the pane canvas on a PC the Herdr app lays out", () => {
     await draw(TUI, renamed);
     expect(dialogTitle()).toContain("Duo tab");
     expect(dialogTitle()).not.toContain("Tab 1");
+  });
+
+  it("renames a lone tab from its menu where the app offers only names, with no pane split, zoom, swap or move", async () => {
+    phone = true;
+    const itemsOf = await draw(NAMES_ONLY_CORE, movable);
+    // the tab's own name is editable; herdr-core renames no pane, splits, zooms, swaps or moves none
+    expect(itemsOf(movable.panes[0] as HerdrPane)).toEqual(["close", "new-terminal", "new-agent-tab", "rename-tab", "close-tab"]);
+    const run = (id: string) => act(async () => { actions(movable.panes[0] as HerdrPane).find((item) => item.id === id)!.run(); });
+    await run("rename-tab");
+    expect(document.querySelector('[role="dialog"]')?.getAttribute("aria-label")).toBe("Rename tab · Tab 1");
+    expect(document.querySelector('[role="dialog"] .pane-rename-form')).not.toBeNull();
+
+    // the row's own menu draws on a wide window too: the pane menu keeps Close pane and gains no pane rename,
+    // and the split tab's divider is not the app's to drag
+    phone = false;
+    await page.render(null);
+    expect((await draw(NAMES_ONLY_CORE, snapshot))(snapshot.panes[0] as HerdrPane)).toEqual(["close"]);
+    expect(zoomButtons()).toHaveLength(0);
+    expect(dividers()).toBe(0);
   });
 
   it("keeps a lone tab with no row on a PC the Herdr app lays out to Close tab, with no move or rename", async () => {

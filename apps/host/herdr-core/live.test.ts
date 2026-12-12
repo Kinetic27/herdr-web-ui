@@ -3,17 +3,18 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HC_METHODS } from "../../../scripts/hc-types.ts";
-import { corePids, stopTestCores } from "../../../scripts/test-hc.ts";
-import { herdrRpc, paneMoveBeside, paneMoveToNewTab, paneRead, paneSendText, ping, sessionSnapshot, tabRename, workspaceClose, workspaceCreate, workspaceRename } from "../herdr/client.ts";
+import { corePids, isolatedHcEnv, isolationProblem, stopTestCores } from "../../../scripts/test-hc.ts";
+import { herdrRpc, paneMoveBeside, paneMoveToNewTab, paneRead, paneRename, paneSendText, ping, sessionSnapshot, tabRename, workspaceClose, workspaceCreate, workspaceRename } from "../herdr/client.ts";
 import { startCoreWire } from "./core-wire.ts";
 import { CoreAttachSession, PAINT_END } from "./attach-session.ts";
-import { HcConnection } from "../../../packages/hc/connection.ts";
+import { HcConnection, HC_GENERATION } from "../../../packages/hc/connection.ts";
 import { spawnHcConnect } from "./hc-connect.ts";
 import { listHcMachines } from "./machine-bridge.ts";
 import { MachineScopedConnection } from "./machine-scope.ts";
 import { startShellAgent } from "../agents/shell-agents.ts";
 import { shellCommandLine } from "../platform/shell-quote.ts";
-import { buildSnapshot } from "../../../packages/hc/snapshot.ts";
+import { buildSnapshot, LAYOUT_DOC } from "../../../packages/hc/snapshot.ts";
+import { renameAppLayout } from "../../../packages/hc/app-layout.ts";
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
 
 /**
@@ -31,6 +32,19 @@ const olderThan = (a: string, b: string): boolean => {
   return false;
 };
 const TEST_MS = 30_000;
+
+/**
+ * Every variable a core of this test's own runs with, all under `root`: home, state, config, runtime,
+ * cache and tmp. Nothing of this process's HC_*, HOME or XDG_* is inherited, and isolationProblem
+ * proves no hc call of the test can reach the user's own core.
+ */
+function isolatedEnv(root: string, extra: Record<string, string> = {}): Record<string, string> {
+  for (const sub of ["home", "state", "config", "run", "cache", "tmp"]) mkdirSync(join(root, sub), { recursive: true, mode: 0o700 });
+  const env = isolatedHcEnv(root, { XDG_CACHE_HOME: join(root, "cache"), TMPDIR: join(root, "tmp"), ...extra });
+  const problem = isolationProblem(env, root);
+  if (problem) throw new Error(`not an isolated core: ${problem}`);
+  return env;
+}
 
 interface Waiter { check: () => boolean; resolve: () => void }
 
@@ -53,17 +67,8 @@ describe.skipIf(!bin)("hc client against a real hc", () => {
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "ovis-hc-live-"));
-    for (const sub of ["state", "config", "run"]) mkdirSync(join(dir, sub), { mode: 0o700 });
-    // an inherited HC_* (a terminal of the user's core, its socket) must not point this test at that core
-    const inherited = Object.entries(process.env).filter((entry): entry is [string, string] => !entry[0].startsWith("HC_") && entry[1] !== undefined);
-    const isolated = {
-      ...Object.fromEntries(inherited),
-      HC_SESSION: `ovis-test-${process.pid}`,
-      XDG_STATE_HOME: join(dir, "state"),
-      XDG_CONFIG_HOME: join(dir, "config"),
-      XDG_RUNTIME_DIR: join(dir, "run"),
-      HC_SOCKET: join(dir, "run", "hc.sock"),
-    };
+    // an inherited HC_* or HOME (a terminal of the user's core, its socket) points nothing here at that core
+    const isolated = isolatedEnv(dir, { HC_SESSION: `ovis-live-${process.pid}` });
     env = isolated;
     const started = Bun.spawn([bin!, "server", "start"], { env: isolated, stdout: "ignore", stderr: "pipe" });
     expect({ exit: await started.exited, stderr: await new Response(started.stderr).text() }).toMatchObject({ exit: 0 });
@@ -381,10 +386,292 @@ describe.skipIf(!bin)("hc client against a real hc", () => {
 });
 
 /**
- * Another machine of a real hc's core, shown as a PC of its own (#2497): two cores of their own
- * (sessions, state, config and runtime folders nobody else uses), the second added to the first as
- * `lab` through a `--via` command that runs its `hc connect` in its own env, as SSH would there.
+ * Names on a core the Herdr app arranges: Ovis reads the app's own `herdr-app` document and renames a
+ * workspace or a tab by one narrow, versioned write of that exact value, on a real hc. Splits, moves,
+ * arrangement and ordering stay off there, and nothing is written in `ovis.*` labels. Two connections
+ * stand in for the two clients (Ovis's adapter, and a native writer reading and writing the same doc),
+ * and the whole core is the test's own: its socket, session, home, XDG folders, cache and tmp.
  */
+interface AppDocument {
+  version: string;
+  windows: unknown[];
+  spaces: { id: string; name: string; folder: string; mods?: unknown; tabs: { id: string; name: string; mods?: unknown; root: unknown }[] }[];
+}
+
+describe.skipIf(!bin)("shared native layout names on a real hc", () => {
+  /** Synthetic opaque trees, mods, window extensions and an empty tab; native private View is separate. */
+  const SPACE = "synthetic-space";
+  const TAB = "synthetic-tab";
+  const OTHER_SPACE = "synthetic-other-space";
+  const OTHER_TAB = "synthetic-other-tab";
+  let dir = "";
+  let env: Record<string, string> | null = null;
+  let pids: number[] = [];
+  /** Ovis's side: the connection the adapter reads and writes through */
+  let hc: HcConnection;
+  /** the other client: a connection of its own, as the Herdr app's writer is */
+  let native: HcConnection;
+  let adapter: ReturnType<typeof startCoreWire> | null = null;
+  let socket = "";
+  /** the version the app's document was seeded at, so a rename proves exactly one increment */
+  let seeded = 0;
+  /** the terminals the document places, started here */
+  const terminals: string[] = [];
+  const TEST_LONG_MS = 60_000;
+
+  const address = (index: number): string => terminals[index]!;
+  /** the document as the app keeps it, with the two terminals this test started */
+  const document = (): AppDocument => ({
+    version: "synthetic-document-version",
+    windows: [{ id: "synthetic-window", view: { space: SPACE, tab: TAB, zoom: 1.25 } }],
+    spaces: [
+      { id: SPACE, name: "Synthetic space", folder: "/synthetic/space", mods: { keep: true }, tabs: [
+        { id: TAB, name: "Synthetic tab", mods: ["keep"], root: { type: "row", id: "synthetic-root", children: [
+          { type: "block", id: "synthetic-first", size: { weight: 1 }, content: { terminal: address(0) } },
+          { type: "block", id: "synthetic-mod", content: { mod: "synthetic-chart", props: { series: [1, 2] } } },
+        ] } },
+        { id: "synthetic-empty-tab", name: "Synthetic empty tab", root: { type: "row", id: "synthetic-empty-root", children: [] } },
+      ] },
+      { id: OTHER_SPACE, name: "Synthetic other space", folder: "/synthetic/other", tabs: [
+        { id: OTHER_TAB, name: "Synthetic other tab", root: { type: "block", id: "synthetic-other", content: { terminal: address(1) } } },
+      ] },
+    ],
+  });
+  const read = async (connection: Pick<HcConnection, "call"> = hc) => connection.call("doc.get", { name: LAYOUT_DOC });
+  /** the document written at the version that value had: the app's own write, by the other client */
+  const writeNative = async (value: unknown, version: number) => {
+    await native.call("doc.set", { name: LAYOUT_DOC, value, version });
+  };
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "ovis-hc-shared-names-"));
+    const isolated = isolatedEnv(dir, { HC_SESSION: `ovis-shared-${process.pid}` });
+    env = isolated;
+    const started = Bun.spawn([bin!, "server", "start"], { env: isolated, stdout: "ignore", stderr: "pipe" });
+    expect({ exit: await started.exited, stderr: await new Response(started.stderr).text() }).toMatchObject({ exit: 0 });
+    pids = await corePids(bin!, isolated);
+    hc = new HcConnection(() => spawnHcConnect(bin!, isolated));
+    native = new HcConnection(() => spawnHcConnect(bin!, isolated));
+    for (const labels of [{ "herdr.space": SPACE, "herdr.tab": TAB }, { "herdr.space": OTHER_SPACE, "herdr.tab": OTHER_TAB }]) {
+      // labeled as the app labels its own: with the app's document gone, Ovis groups them by these alone
+      terminals.push((await hc.call("terminal.run", { argv: ["/bin/cat"], cwd: dir, labels })).address);
+    }
+    // the app's document at the version hc has (zero for a name never written)
+    const initial = await read();
+    seeded = initial.version + 1;
+    await hc.call("doc.set", { name: LAYOUT_DOC, value: document(), version: initial.version });
+    socket = join(dir, "herdr.sock");
+    adapter = startCoreWire(hc, socket);
+  }, TEST_LONG_MS);
+
+  afterAll(async () => {
+    await adapter?.stop();
+    hc?.close();
+    native?.close();
+    // only this test's core, by its own isolated env, its holders included
+    const { stopped, killed, unproven, socketsLeft } = bin && env ? await stopTestCores(bin, [{ env, pids }], WAIT_MS) : { stopped: [], killed: [], unproven: [], socketsLeft: [] };
+    if (dir && unproven.length === 0) rmSync(dir, { recursive: true, force: true });
+    expect({ stopped, killed, unproven, socketsLeft }).toEqual({ stopped: bin && env ? [0] : [], killed: [], unproven: [], socketsLeft: [] });
+  }, TEST_LONG_MS);
+
+  it("offers rename on the app's editable document and no split, move, arrange or worktrees", async () => {
+    expect((await ping(socket, WAIT_MS)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
+    // the four operations the offer keeps off are refused by their own calls, not only by the offer
+    await expect(paneRename(address(0), "shared pane", socket)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(herdrRpc("pane.split", { target_pane_id: address(0), direction: "right" }, socket)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(herdrRpc("tab.move", { tab_id: TAB, insert_index: 1 }, socket)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(herdrRpc("workspace.move", { workspace_id: SPACE, insert_index: 1 }, socket)).rejects.toMatchObject({ code: "unsupported" });
+    // and none of those refusals wrote the document
+    expect((await read()).version).toBe(seeded);
+  }, TEST_LONG_MS);
+
+  it("renames a workspace and a tab by one narrow versioned write each, every other field kept", async () => {
+    const before = await read();
+    const expected = document();
+    const running = new Map<string, number | null>();
+    for (const terminal of terminals) running.set(terminal, (await hc.call("terminal.get", { terminal })).pid ?? null);
+    await workspaceRename(SPACE, "Reviewed workspace", socket);
+    const afterWorkspace = await read();
+    expect(afterWorkspace.version).toBe(before.version + 1);
+    expected.spaces[0]!.name = "Reviewed workspace";
+    expect(afterWorkspace.value).toEqual(expected);
+    await tabRename(TAB, "Reviewed tab", socket);
+    const afterTab = await read();
+    expect(afterTab.version).toBe(before.version + 2);
+    expected.spaces[0]!.tabs[0]!.name = "Reviewed tab";
+    expect(afterTab.value).toEqual(expected);
+    // the names as the snapshot shows them, and no name in a label, no terminal started, killed or relabeled
+    const snapshot = await sessionSnapshot(socket);
+    expect(snapshot.workspaces.map((workspace) => [workspace.workspace_id, workspace.label])).toEqual([[SPACE, "Reviewed workspace"], [OTHER_SPACE, "Synthetic other space"]]);
+    expect(snapshot.tabs.filter((tab) => tab.workspace_id === SPACE && tab.pane_count > 0).map((tab) => [tab.tab_id, tab.label])).toEqual([[TAB, "Reviewed tab"]]);
+    expect(snapshot.panes.map((pane) => pane.pane_id).sort()).toEqual([...terminals].sort());
+    for (const terminal of terminals) {
+      const record = await hc.call("terminal.get", { terminal });
+      expect(Object.keys(record.labels ?? {}).filter((key) => key.startsWith("ovis."))).toEqual([]);
+      expect(record.pid ?? null).toBe(running.get(terminal) ?? null);
+    }
+  }, TEST_LONG_MS);
+
+  it("reads the other client's own name change, and the other client reads Ovis's through doc.get and events", async () => {
+    // the other client renames a tab in its document, at the version it read
+    const current = await read();
+    const value = structuredClone(current.value) as ReturnType<typeof document>;
+    value.spaces[1]!.tabs[0]!.name = "Native renamed tab";
+    const layouts: unknown[] = [];
+    const subscription = await hc.open("events.subscribe", { docs: [LAYOUT_DOC] }, {
+      onData: (payload) => {
+        for (const line of new TextDecoder().decode(payload).split("\n").filter((entry) => entry !== "")) layouts.push(JSON.parse(line));
+      },
+      onClose: () => {},
+    });
+    try {
+      await writeNative(value, current.version);
+      // Ovis reads the app's name through its own snapshot, with no write of its own
+      const shown = await untilValue("the app's tab name", async () => {
+        const tab = (await sessionSnapshot(socket)).tabs.find((candidate) => candidate.tab_id === OTHER_TAB);
+        return tab?.label === "Native renamed tab" ? tab : undefined;
+      });
+      expect(shown.workspace_id).toBe(OTHER_SPACE);
+      expect((await read()).version).toBe(current.version + 1);
+      // and a rename Ovis makes is in the document the other client reads, with one doc event of that version
+      const ovisBefore = await read();
+      await tabRename(OTHER_TAB, "From ovis", socket);
+      const ovisAfter = await native.call("doc.get", { name: LAYOUT_DOC });
+      expect(ovisAfter.version).toBe(ovisBefore.version + 1);
+      const tabs = (ovisAfter.value as ReturnType<typeof document>).spaces[1]!.tabs;
+      expect(tabs.map((tab) => [tab.id, tab.name])).toEqual([[OTHER_TAB, "From ovis"]]);
+      const seen = await untilValue("the doc event", () => layouts
+        .map((message) => message as { method?: string; params?: { type?: string; data?: { name?: string; version?: number } } })
+        .filter((message) => message.method === "event" && message.params?.type === "doc" && message.params.data?.name === LAYOUT_DOC)
+        .map((message) => message.params!.data!.version!)
+        .find((version) => version >= ovisAfter.version));
+      expect(seen).toBe(ovisAfter.version);
+    } finally {
+      await subscription.channel.close();
+    }
+  }, TEST_LONG_MS);
+
+  it("keeps another client's unrelated edit, refuses its own field taken elsewhere, and writes nothing for a name it has", async () => {
+    const captured = await read();
+    const original = structuredClone(captured.value) as ReturnType<typeof document>;
+    // the other client moves an unrelated field on while Ovis holds the version it read
+    const elsewhere = structuredClone(original);
+    elsewhere.spaces[1]!.folder = "/synthetic/elsewhere";
+    await writeNative(elsewhere, captured.version);
+    // one recognized conflict is reread and the narrow intent applied to the fresh value
+    await renameAppLayout(hc, captured, { tab: TAB, name: "Retried tab" });
+    const retried = await read();
+    expect(retried.version).toBe(captured.version + 2);
+    const expected = structuredClone(elsewhere);
+    expected.spaces[0]!.tabs[0]!.name = "Retried tab";
+    expect(retried.value).toEqual(expected);
+    // the other client gives that same tab a name: Ovis's different one is refused, and the app's stays
+    const contested = await read();
+    const theirs = structuredClone(contested.value) as ReturnType<typeof document>;
+    theirs.spaces[0]!.tabs[0]!.name = "Native wins";
+    await writeNative(theirs, contested.version);
+    await expect(renameAppLayout(hc, contested, { tab: TAB, name: "Mine" })).rejects.toMatchObject({ kind: "conflict" });
+    expect(await read()).toEqual({ value: theirs, version: contested.version + 1 });
+    // the name it already has: no write at all
+    const unchanged = await read();
+    await renameAppLayout(hc, unchanged, { tab: TAB, name: "Native wins" });
+    expect((await read()).version).toBe(unchanged.version);
+    // a target the document no longer holds is refused, not looked for in a label
+    await expect(renameAppLayout(hc, unchanged, { tab: "synthetic-missing", name: "Gone" })).rejects.toMatchObject({ code: "tab_not_found" });
+    await expect(renameAppLayout(hc, unchanged, { workspace: "synthetic-missing", name: "Gone" })).rejects.toMatchObject({ code: "workspace_not_found" });
+  }, TEST_LONG_MS);
+
+  it("refuses to rewrite a raw integer JS cannot hold, keeping the app's exact digits", async () => {
+    // The app wrote a number past 2^53-1: the framed client reads it rounded, so a write of what it
+    // read would hand the app a different number. Ovis refuses rather than rewrite the document lossily.
+    const plain = await plainHc(env!["HC_SOCKET"]!);
+    const before = await read();
+    try {
+      const stated = JSON.parse(await plain.call("doc.get", `{"name":${JSON.stringify(LAYOUT_DOC)}}`)) as { result: { version: number } };
+      // a placeholder a raw digit string takes the place of: JSON.stringify would round it on the way out
+      const exact = JSON.stringify({ ...document(), extension: { counter: 0 } }).replace("\"counter\":0", "\"counter\":9007199254740993");
+      const wrote = JSON.parse(await plain.call("doc.set", `{"name":${JSON.stringify(LAYOUT_DOC)},"value":${exact},"version":${stated.result.version}}`)) as { result?: { version: number }; error?: unknown };
+      expect(wrote.error).toBeUndefined();
+      const seededVersion = wrote.result!.version;
+      const asWritten = async () => (await plain.call("doc.get", `{"name":${JSON.stringify(LAYOUT_DOC)}}`)).includes("\"counter\":9007199254740993");
+      expect(await asWritten()).toBe(true);
+      // the offer keeps rename off for a document it cannot write without losing that number
+      expect((await ping(socket, WAIT_MS)).layout?.rename).toBe(false);
+      await expect(workspaceRename(SPACE, "Would lose the number", socket)).rejects.toMatchObject({ code: "unsupported" });
+      await expect(tabRename(TAB, "Would lose the number", socket)).rejects.toMatchObject({ code: "unsupported" });
+      // and neither refusal wrote it: the exact digits and the version are as the app left them
+      const after = JSON.parse(await plain.call("doc.get", `{"name":${JSON.stringify(LAYOUT_DOC)}}`)) as { result: { version: number } };
+      expect(after.result.version).toBe(seededVersion);
+      expect(await asWritten()).toBe(true);
+      expect((await sessionSnapshot(socket)).workspaces.find((workspace) => workspace.workspace_id === SPACE)?.label).toBe("Synthetic space");
+    } finally {
+      // the document of the other tests comes back, at the version that one has
+      const current = await read();
+      await hc.call("doc.set", { name: LAYOUT_DOC, value: before.value, version: current.version });
+      plain.close();
+    }
+  }, TEST_LONG_MS);
+
+  it("keeps Ovis's own label names where the app's document is gone again", async () => {
+    const current = await read();
+    await hc.call("doc.set", { name: LAYOUT_DOC, value: null, version: current.version });
+    expect((await ping(socket, WAIT_MS)).layout?.rename).toBe(true);
+    // own cores keep names in labels, as before: a rename writes ovis.workspace on every terminal of it
+    await workspaceRename(SPACE, "Own labelled workspace", socket);
+    const labels = [];
+    for (const terminal of terminals) labels.push((await hc.call("terminal.get", { terminal })).labels?.["ovis.workspace"]);
+    expect(labels).toEqual(["Own labelled workspace", undefined]);
+    expect((await sessionSnapshot(socket)).workspaces.find((workspace) => workspace.workspace_id === SPACE)?.label).toBe("Own labelled workspace");
+  }, TEST_LONG_MS);
+});
+
+/**
+ * A core's plain (unframed) line, as `hc` itself speaks it before framing: the raw JSON of an answer, with
+ * no JS number ever made of it. The framed client parses every answer, so an integer past 2^53-1 reads
+ * back rounded there; this connection observes those digits without reserializing that rounded value.
+ */
+async function plainHc(path: string): Promise<{ call: (method: string, params: string) => Promise<string>; close: () => void }> {
+  const decoder = new TextDecoder();
+  const waiting = new Map<number, (line: string) => void>();
+  let buffered = "";
+  let next = 0;
+  const socket = await Bun.connect({
+    unix: path,
+    socket: {
+      open() {},
+      data(_socket, chunk) {
+        buffered += decoder.decode(chunk);
+        for (let at = buffered.indexOf("\n"); at !== -1; at = buffered.indexOf("\n")) {
+          const line = buffered.slice(0, at);
+          buffered = buffered.slice(at + 1);
+          const answered = (JSON.parse(line) as { id?: number }).id;
+          if (typeof answered === "number") waiting.get(answered)?.(line);
+        }
+      },
+      close() {},
+    },
+  });
+  const call = (method: string, params: string): Promise<string> => {
+    const id = ++next;
+    const { promise, resolve } = Promise.withResolvers<string>();
+    waiting.set(id, resolve);
+    socket.write(`{"jsonrpc":"2.0","id":${id},"method":${JSON.stringify(method)},"params":${params}}\n`);
+    return promise;
+  };
+  await call("hello", `{"generation":${HC_GENERATION},"framed":false}`);
+  return { call, close: () => socket.end() };
+}
+
+/** resolves `valueOf()` once it is not undefined, or throws what `what` waited for */async function untilValue<T>(what: string, valueOf: () => T | undefined | Promise<T | undefined>): Promise<T> {
+  const deadline = Date.now() + WAIT_MS;
+  for (;;) {
+    const value = await valueOf();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error(`no ${what} within ${WAIT_MS}ms`);
+    await Bun.sleep(25);
+  }
+}
+
 describe.skipIf(!bin)("another machine of a real hc's core", () => {
   let dir = "";
   /** each core's env, set only once every isolating variable is in it */
@@ -416,24 +703,19 @@ describe.skipIf(!bin)("another machine of a real hc's core", () => {
     // `--via` finds hc on the PATH as `herdr-core`
     mkdirSync(join(dir, "bin"));
     symlinkSync(bin!, join(dir, "bin", "herdr-core"));
-    const inherited = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => !entry[0].startsWith("HC_") && entry[1] !== undefined));
     for (const name of ["here", "lab"]) {
-      for (const sub of ["state", "config", "run"]) mkdirSync(join(dir, name, sub), { recursive: true, mode: 0o700 });
-      envs.push({
-        ...inherited,
+      // each core's own HOME, cache and tmp too: the root of this test alone, never the user's
+      envs.push(isolatedEnv(join(dir, name), {
         PATH: `${join(dir, "bin")}:${process.env["PATH"] ?? "/usr/bin:/bin"}`,
-        HC_SESSION: `ovis-test-${name}-${process.pid}`,
-        XDG_STATE_HOME: join(dir, name, "state"),
-        XDG_CONFIG_HOME: join(dir, name, "config"),
-        XDG_RUNTIME_DIR: join(dir, name, "run"),
-        HC_SOCKET: join(dir, name, "run", "hc.sock"),
-      });
+        HC_SESSION: `ovis-machine-${name}-${process.pid}`,
+      }));
     }
     const [here, lab] = envs as [Record<string, string>, Record<string, string>];
     await run(here, ["server", "start"]);
     await run(lab, ["server", "start"]);
     const via = join(dir, "bin", "via-lab");
-    const assignments = Object.entries(lab).filter(([key]) => key.startsWith("HC_") || key.startsWith("XDG_") || key === "PATH").map(([key, value]) => `${key}='${value}'`).join(" ");
+    // the whole isolated environment goes over `--via`: its HOME, XDG folders and cache, not just HC_*
+    const assignments = Object.entries(lab).map(([key, value]) => `${key}='${value.replaceAll("'", `'\\''`)}'`).join(" ");
     writeFileSync(via, `#!/bin/sh\nexec env ${assignments} sh -c "$1"\n`);
     chmodSync(via, 0o755);
     for (const env of envs) pids.push(await corePids(bin!, env));
@@ -471,5 +753,34 @@ describe.skipIf(!bin)("another machine of a real hc's core", () => {
       return read.text.includes("lab-42") ? read.text : null;
     });
     expect(text).toContain("lab-42");
+  }, TEST_MS);
+
+  it("renames only the permanent target's native document when both cores use the same layout ids", async () => {
+    const here = new HcConnection(() => spawnHcConnect(bin!, envs[0]!));
+    const lab = new HcConnection(() => spawnHcConnect(bin!, envs[1]!));
+    const originals = await Promise.all([here.call("doc.get", { name: LAYOUT_DOC }), lab.call("doc.get", { name: LAYOUT_DOC })]);
+    try {
+      const local = await here.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "here", "home") });
+      const remote = await lab.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "lab", "home") });
+      const localValue = { spaces: [{ id: "scoped-space", name: "Local unchanged", tabs: [{ id: "scoped-tab", name: "Local tab", root: { type: "block", id: "local-block", content: { terminal: local.address } } }] }], scope: "here" };
+      const remoteValue = { spaces: [{ id: "scoped-space", name: "Remote original", tabs: [{ id: "scoped-tab", name: "Remote tab", root: { type: "block", id: "remote-block", content: { terminal: remote.address } } }] }], scope: "lab" };
+      await here.call("doc.set", { name: LAYOUT_DOC, value: localValue, version: originals[0]!.version });
+      await lab.call("doc.set", { name: LAYOUT_DOC, value: remoteValue, version: originals[1]!.version });
+      const localBefore = await here.call("doc.get", { name: LAYOUT_DOC });
+      await workspaceRename("scoped-space", "Remote renamed", socket);
+      await tabRename("scoped-tab", "Remote renamed tab", socket);
+      const expected = structuredClone(remoteValue);
+      expected.spaces[0]!.name = "Remote renamed";
+      expected.spaces[0]!.tabs[0]!.name = "Remote renamed tab";
+      expect(await lab.call("doc.get", { name: LAYOUT_DOC })).toEqual({ value: expected, version: originals[1]!.version + 3 });
+      expect(await here.call("doc.get", { name: LAYOUT_DOC })).toEqual(localBefore);
+      expect((await sessionSnapshot(socket)).workspaces.find((workspace) => workspace.workspace_id === "scoped-space")?.label).toBe("Remote renamed");
+    } finally {
+      for (const [index, connection] of [here, lab].entries()) {
+        const current = await connection.call("doc.get", { name: LAYOUT_DOC });
+        await connection.call("doc.set", { name: LAYOUT_DOC, value: originals[index]!.value, version: current.version });
+        connection.close();
+      }
+    }
   }, TEST_MS);
 });

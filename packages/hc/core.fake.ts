@@ -37,8 +37,8 @@
  * Not modelled: plain mode past hello, observers' `resize_notifications` repaints, the 4 MiB
  * backlog repaint, history, the screen itself (a test supplies the paint), document size limits,
  * heartbeat timing (a test sends one), `foreground`, `status` and `turn` events, other machines.
- * One rule is the fake's own: every `doc.set` of `herdr-app` fails and is recorded, so a suite can
- * show Ovis never wrote the desktop app's layout.
+ * One rule is the fake's own: by default `doc.set` of `herdr-app` fails and is recorded. Shared
+ * editing tests opt in to its ordinary CAS/event behavior; unrelated suites keep the refusal guard.
  */
 
 import { createServer, type Socket } from "node:net";
@@ -64,6 +64,8 @@ interface Answer<M extends HcMethod> { result: Reply<M>; after?: () => void }
 const NAME = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
 export interface FakeCoreOptions {
+  /** Native shared-document editing tests only; default refuses and audits every app-layout write. */
+  allowAppWrites?: boolean;
   /** hello's `version` (default 0.1.18) */
   version?: string;
   /** hello's `features`: leave `automatic_input` out for a core like 0.1.17 (default FEATURES_0_1_18) */
@@ -277,7 +279,7 @@ class Line {
 export class FakeHcCore {
   /** everything that happened, in order */
   readonly log: FakeEntry[] = [];
-  /** every `doc.set` of `herdr-app` (each one failed) */
+  /** every attempted `doc.set` of `herdr-app`; the normal reply log distinguishes accepted and refused */
   readonly herdrAppWrites: Record<string, unknown>[] = [];
   /** documents by name */
   readonly docs = new Map<string, { value: unknown; version: number }>();
@@ -293,6 +295,7 @@ export class FakeHcCore {
   private readonly info: CoreInfo;
   private readonly machines: MachineView[];
   private readonly late: (() => boolean) | null;
+  private readonly allowAppWrites: boolean;
   private readonly lines = new Map<number, Line>();
   private readonly terminals = new Map<string, Held>();
   private nextLine = 1;
@@ -304,6 +307,7 @@ export class FakeHcCore {
   private readonly refusedFolders = new Set<string>();
 
   constructor(options: FakeCoreOptions = {}) {
+    this.allowAppWrites = options.allowAppWrites === true;
     this.version = options.version ?? "0.1.18";
     this.features = options.features ?? FEATURES_0_1_18;
     this.exec = options.exec;
@@ -863,7 +867,7 @@ export class FakeHcCore {
     const name = docName(params);
     if (name === "herdr-app") {
       this.herdrAppWrites.push({ ...params });
-      throw new CallError(-32000, "refused", "this fake refuses every doc.set of herdr-app: Ovis never writes the desktop app's layout", "write ovis-layout instead");
+      if (!this.allowAppWrites) throw new CallError(-32000, "refused", "this fake refuses app-layout writes unless the test opts in", "use allowAppWrites for shared editing tests");
     }
     if (typeof params.version !== "number") throw missing("version");
     const stored = this.docs.get(name) ?? { value: null, version: 0 };

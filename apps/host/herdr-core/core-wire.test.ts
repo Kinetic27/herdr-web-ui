@@ -277,12 +277,18 @@ describe("herdr-core adapter", () => {
     expect(await ping(socket)).toEqual({ version: "0.1.14", protocol: 22, terminal_attach: true, runtime: "herdr-core", layout: { rename: false, split: false, move: false, arrange: false, worktrees: false } });
   });
 
-  it("offers Ovis's own layout calls only on a core whose Herdr app document was never written", async () => {
+  it("offers Ovis's own layout calls where it arranges the core, and a rename alone in a shared document it can edit safely", async () => {
     const { socket } = await setup([terminal("t1")], { "doc.get": () => ({ value: null, version: 0 }) });
     expect((await ping(socket)).layout).toEqual({ rename: true, split: false, move: true, arrange: false, worktrees: true });
     // splits, zoom and order need a core that writes documents, as its hello says
     const writes = await setup([terminal("t1")], { "doc.get": () => ({ value: null, version: 0 }), "doc.set": () => ({ version: 1 }) });
     expect((await ping(writes.socket)).layout).toEqual({ rename: true, split: true, move: true, arrange: true, worktrees: true });
+    // the app arranges this core: its own document's names are the truth, and only a narrow edit of one is offered
+    const shared = await setup([terminal("t1")], { "doc.get": () => ({ value: LAYOUT, version: 1 }), "doc.set": () => ({ version: 2 }) });
+    expect((await ping(shared.socket)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
+    // the same document, on a core whose hello names no doc.set: nothing Ovis can write
+    const noWrites = await setup([terminal("t1")], { hello: () => ({ methods: ["hello", "terminal.list", "terminal.get", "doc.get"] }), "doc.get": () => ({ value: LAYOUT, version: 1 }) });
+    expect((await ping(noWrites.socket)).layout).toEqual({ rename: false, split: false, move: false, arrange: false, worktrees: false });
   });
 
   it("answers herdr's session snapshot with the app's spaces over hc's terminals", async () => {
@@ -2617,6 +2623,66 @@ describe("herdr-core adapter, Ovis's layout document", () => {
     expect(store.writes).toEqual([]);
   });
 
+  it("renames a workspace and a tab in the app's own document on a core it arranges, without showing that document", async () => {
+    const raw = {
+      spaces: [{ id: "s1", name: "api", folder: "/srv/api", extra: { palette: "fictional-private" }, tabs: [
+        { id: "s1t1", name: "build", nativeOpaque: { keep: true }, root: { type: "row", id: "r", children: [
+          { type: "block", id: "b1", content: { terminal: "t1" } },
+          { type: "block", id: "b2", hidden: true, content: { terminal: "t2" } },
+        ] } },
+      ] }],
+      unmodeledRoot: { keep: true },
+    };
+    const store = documents();
+    store.docs.set("herdr-app", { value: structuredClone(raw), version: 3 });
+    const { socket, cores } = await core([labeled("t1", "s1", "s1t1"), labeled("t2", "s1", "s1t1")], store);
+    expect((await ping(socket)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
+    // the snapshot is the same view as before: the raw document stays inside the adapter
+    const shown = await sessionSnapshot(socket);
+    expect(shown.workspaces.map((workspace) => [workspace.workspace_id, workspace.label])).toEqual([["s1", "api"]]);
+    expect(shown.tabs.map((tab) => [tab.tab_id, tab.label])).toEqual([["s1t1", "build"]]);
+    expect(JSON.stringify(shown)).not.toContain("fictional-private");
+    expect(JSON.stringify(shown)).not.toContain("nativeOpaque");
+    expect(JSON.stringify(shown)).not.toContain("unmodeledRoot");
+    // a name is the raw field of that entry; every other field, unknown or hidden, comes back as it was
+    const expected = structuredClone(raw);
+    expected.spaces[0]!.name = "deploy";
+    await workspaceRename("s1", "deploy", socket);
+    expect(store.docs.get("herdr-app")).toEqual({ value: expected, version: 4 });
+    expected.spaces[0]!.tabs[0]!.name = "release";
+    await tabRename("s1t1", "release", socket);
+    expect(store.docs.get("herdr-app")).toEqual({ value: expected, version: 5 });
+    expect((await sessionSnapshot(socket)).workspaces[0]!.label).toBe("deploy");
+    expect((await sessionSnapshot(socket)).tabs[0]!.label).toBe("release");
+    // the same endpoints refuse what they refused before: no pane name here, no Other terminals, no unknown target
+    expect(cores.flatMap((held) => held.calls).filter((call) => call.method === "terminal.label")).toEqual([]);
+    await expect(herdrRpc("pane.rename", { pane_id: "t1", label: "logs" }, socket)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(workspaceRename("hc-other", "rest", socket)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(workspaceRename("gone", "rest", socket)).rejects.toMatchObject({ code: "workspace_not_found" });
+    await expect(tabRename("gone", "rest", socket)).rejects.toMatchObject({ code: "tab_not_found" });
+    expect(store.docs.get("herdr-app")).toEqual({ value: expected, version: 5 });
+  });
+
+  it("offers no rename in a document it cannot edit safely, nor on a core that writes no documents", async () => {
+    // an envelope Ovis cannot trust: a name that is not a string, which it reads as labels and writes nothing into
+    const malformed = documents();
+    malformed.docs.set("herdr-app", { value: { spaces: [{ id: "s1", name: 4, tabs: [{ id: "s1t1", name: "main", root: { type: "row", id: "r", children: [{ type: "block", id: "b1", content: { terminal: "t1" } }] } }] }] }, version: 2 });
+    const broken = await core([labeled("t1", "s1", "s1t1")], malformed);
+    expect((await ping(broken.socket)).layout).toEqual({ rename: false, split: false, move: false, arrange: false, worktrees: false });
+    await expect(workspaceRename("s1", "deploy", broken.socket)).rejects.toMatchObject({ code: "unsupported" });
+    expect([malformed.writes, malformed.docs.get("herdr-app")!.version]).toEqual([[], 2]);
+    // the same valid document on a core that names no doc.set in its hello
+    const store = documents();
+    store.docs.set("herdr-app", { value: structuredClone(LAYOUT), version: 1 });
+    const { socket } = await setup([terminal("t1", { labels: { "herdr.space": "s1", "herdr.tab": "s1t1" } })], {
+      ...store.handlers,
+      hello: () => ({ methods: ["hello", "terminal.list", "terminal.get", "doc.get"] }),
+    });
+    expect((await ping(socket)).layout).toEqual({ rename: false, split: false, move: false, arrange: false, worktrees: false });
+    await expect(tabRename("s1t1", "release", socket)).rejects.toMatchObject({ code: "unsupported" });
+    expect([store.writes, store.docs.get("herdr-app")!.version]).toEqual([[], 1]);
+  });
+
   it("names a pane in a label, and shows the terminal's own name once it is cleared", async () => {
     const { socket, terminals } = await core([terminal("t1", { name: "shell", labels: { "herdr.space": "S", "herdr.tab": "T" } })]);
     await herdrRpc("pane.rename", { pane_id: "t1", label: "logs" }, socket);
@@ -2907,6 +2973,33 @@ describe("another machine of the core, as its own PC (#2497)", () => {
       },
     }, undefined, "lab");
     expect((await sessionSnapshot(socket)).workspaces[0]!.worktree).toEqual({ repo_key: "/srv/lab/.git", repo_name: "lab", repo_root: "/srv/lab", checkout_path: "/srv/lab/wt", is_linked_worktree: true });
+  });
+
+  it("renames that machine's shared document through its permanent id, and reaches nothing when the name is not its own", async () => {
+    const shared = { spaces: [{ id: "lab-s1", name: "lab work", folder: "/srv/lab", tabs: [
+      { id: "lab-s1t1", name: "shell", root: { type: "row", id: "r", children: [{ type: "block", id: "b1", content: { terminal: "t1" } }] } },
+    ] }] };
+    const writes: Record<string, unknown>[] = [];
+    const { socket, cores } = await setup([terminal("lab/t1", { labels: { "herdr.space": "lab-s1", "herdr.tab": "lab-s1t1" } })], {
+      "doc.get": (params) => ({ value: params["name"] === "herdr-app" ? shared : { schema: 1, workspaces: [] }, version: 1 }),
+      "doc.set": (params) => {
+        writes.push(params);
+        return { version: 2 };
+      },
+    }, undefined, "lab");
+    expect((await ping(socket)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
+    await workspaceRename("lab-s1", "deployed", socket);
+    // the write is that machine's document, at the version it read, and names no shorter id of this core's own
+    expect(writes).toEqual([{ name: "herdr-app", version: 1, on: "lab-id", value: { ...shared, spaces: [{ ...shared.spaces[0]!, name: "deployed" }] } }]);
+    expect(cores[0]!.calls.filter((call) => call.method === "doc.get").every((call) => call.params["on"] === "lab-id")).toBe(true);
+    // its name now belongs to another machine: no read and no write reaches the terminal or the document that share this id's short name
+    const moved = await setup([terminal("lab/t1", { labels: { "herdr.space": "lab-s1", "herdr.tab": "lab-s1t1" } })], {
+      "machine.list": () => ({ machines: [{ name: "lab", id: "vps-id", host: "vps", state: "connected", target: "vps", version: "0.1.23" }] }),
+      "doc.get": () => ({ value: shared, version: 1 }),
+      "doc.set": () => ({ version: 2 }),
+    }, undefined, "lab");
+    await expect(workspaceRename("lab-s1", "deployed", moved.socket)).rejects.toMatchObject({ code: "connect_failed" });
+    expect(moved.cores.flatMap((held) => held.calls).filter((call) => call.method !== "machine.list" && call.method !== "hello")).toEqual([]);
   });
 
   it("reaches each terminal by its address on the core, and starts a new one there", async () => {

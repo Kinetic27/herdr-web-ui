@@ -13,8 +13,9 @@ import { isRecord } from "../../../packages/hc/record.ts";
 import { agentInfoOf, agyPlanReview, coreHost, type FirstTurn, type SessionOf, type HcTerminal, hcKeyName, HERDR_PROTOCOL, keyBytes, LAYOUT_DOC, OTHER_WORKSPACE_ID, processInfoOf, runsCommandString, SPACE_LABEL, TAB_LABEL, WORKSPACE_NAME_LABEL } from "../../../packages/hc/snapshot.ts";
 import { restoreScreenSupported } from "./restore-screen.ts";
 import { AdapterError } from "../../../packages/hc/errors.ts";
+import { appLayoutEditable } from "../../../packages/hc/app-layout.ts";
 import { decided, type HandOff, handOverAs, handOverHeld, HerdrError, UNNAMED } from "../herdr/channel.ts";
-import { layoutCalls, LayoutStore, moveBesideEdit, newLayoutId, ownsLayout, ratioEdit, readCore, RESIZE_STEP, resizeEdit, swapEdit, zoomEdit } from "../../../packages/hc/layout-ops.ts";
+import { layoutCalls, LayoutStore, type LayoutView, moveBesideEdit, newLayoutId, ownsLayout, ratioEdit, readCore, RESIZE_STEP, resizeEdit, swapEdit, zoomEdit } from "../../../packages/hc/layout-ops.ts";
 import { checkoutHolding, defaultCheckoutPath, factsOf, git, gitDirIdentity, labeledWorktree, realPath, type Checkout, type Repository, repositoryOf, type RepositoryReads, WORKTREE_LABEL, WorktreeError, worktreeFolder, worktreeLabel } from "../../../packages/hc/worktrees.ts";
 import type { PaneInfo, SessionSnapshot, WorkspaceWorktreeInfo } from "../../../packages/protocol/runtime-api.ts";
 import type { WorktreeInfo } from "../../../packages/hc/worktree-info.ts";
@@ -103,11 +104,11 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
    * herdr's snapshot of the core, whether Ovis keeps its layout (ownsLayout), from one read of the
    * app's document, and the git folder identity behind each workspace's facts that git gave.
    */
-  type ReadResult = { shown: SessionSnapshot; own: boolean; gitIds: Map<string, string | null>; started: Map<string, string> };
+  type ReadResult = LayoutView & { gitIds: Map<string, string | null>; started: Map<string, string> };
   const readOnce = async (): Promise<ReadResult> => {
     const began = Date.now();
     const stamp = places.begin();
-    const { shown, own, terminals: listed } = await readCore(hc, {
+    const { shown, own, appDocument, terminals: listed } = await readCore(hc, {
       firstTurn, sessionOf, host: coreHost(options.otherMachine, platform),
       shown: (terminals) => {
         forgetTurns(new Set(terminals.map((terminal) => terminal.address)));
@@ -155,7 +156,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       workspace.worktree = drawn;
     }));
     places.keep(stamp, shown.panes);
-    return { shown, own, gitIds, started };
+    return { shown, own, appDocument, gitIds, started };
   };
   /**
    * Calls at once share a read of the core, but never one begun before they asked: a snapshot asked for after
@@ -412,12 +413,13 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     async ping() {
       const [hello, doc, ovis] = await Promise.all([hc.hello(), hc.call("doc.get", { name: LAYOUT_DOC }), hc.call("doc.get", { name: OVIS_LAYOUT_DOC })]);
       const own = ownsLayout(doc.value);
+      const rename = own || layoutCalls(hello) && appLayoutEditable(doc.value);
       // splits, their ratios, zoom, swap and order live in Ovis's document: only where hc writes one this Ovis may write
       const arrange = own && layoutCalls(hello) && !foreignLayout(ovis.value);
       // a checkout opens as a workspace Ovis places: only where Ovis keeps the layout
       // hc's `restore_screen` is set in this PC's own settings file (runtime.ts coreRestoreScreen)
       const restoreScreen = !options.otherMachine && (platform === "linux" || platform === "darwin") && restoreScreenSupported(hello.version);
-      return { version: hello.version, protocol: HERDR_PROTOCOL, capabilities: { direct_terminal_attach: true, runtime: "herdr-core", layout: { rename: own, split: arrange, move: own, arrange, worktrees: own && !options.otherMachine }, ...(restoreScreen ? { restore_screen: true } : {}) } };
+      return { version: hello.version, protocol: HERDR_PROTOCOL, capabilities: { direct_terminal_attach: true, runtime: "herdr-core", layout: { rename, split: arrange, move: own, arrange, worktrees: own && !options.otherMachine }, ...(restoreScreen ? { restore_screen: true } : {}) } };
     },
     async "session.snapshot"() {
       return { snapshot: await snapshot() };
@@ -630,7 +632,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       await layouts.close({ workspace: paneIdOf(params, "workspace_id"), group: params["close_group"] === true });
       return { type: "ok" };
     },
-    // A name Ovis gives is a label (LayoutStore `rename`).
+    // LayoutStore renames a label-owned target or its raw native shared field.
     async "workspace.rename"(params) {
       const workspaceId = paneIdOf(params, "workspace_id");
       await layouts.rename({ workspace: workspaceId, name: nameOf(params) });
