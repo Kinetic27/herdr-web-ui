@@ -413,13 +413,15 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     async ping() {
       const [hello, doc, ovis] = await Promise.all([hc.hello(), hc.call("doc.get", { name: LAYOUT_DOC }), hc.call("doc.get", { name: OVIS_LAYOUT_DOC })]);
       const own = ownsLayout(doc.value);
-      const rename = own || layoutCalls(hello) && appLayoutEditable(doc.value);
-      // splits, their ratios, zoom, swap and order live in Ovis's document: only where hc writes one this Ovis may write
+      const shared = !own && layoutCalls(hello) && appLayoutEditable(doc.value);
+      const rename = own || shared;
+      // Own splits, ratios, zoom, swap and order require a known writable Ovis document.
       const arrange = own && layoutCalls(hello) && !foreignLayout(ovis.value);
+      const reorder = arrange || shared;
       // a checkout opens as a workspace Ovis places: only where Ovis keeps the layout
       // hc's `restore_screen` is set in this PC's own settings file (runtime.ts coreRestoreScreen)
       const restoreScreen = !options.otherMachine && (platform === "linux" || platform === "darwin") && restoreScreenSupported(hello.version);
-      return { version: hello.version, protocol: HERDR_PROTOCOL, capabilities: { direct_terminal_attach: true, runtime: "herdr-core", layout: { rename, split: arrange, move: own, arrange, worktrees: own && !options.otherMachine }, ...(restoreScreen ? { restore_screen: true } : {}) } };
+      return { version: hello.version, protocol: HERDR_PROTOCOL, capabilities: { direct_terminal_attach: true, runtime: "herdr-core", layout: { rename, reorder, split: arrange, move: own, arrange, worktrees: own && !options.otherMachine }, ...(restoreScreen ? { restore_screen: true } : {}) } };
     },
     async "session.snapshot"() {
       return { snapshot: await snapshot() };
@@ -692,7 +694,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       const after = await outcome(paneId, changed, reason);
       return { zoom: { ...after, zoomed: after.layout.zoomed } };
     },
-    // Order lives in Ovis's document; Other terminals and a helper's tab follow what they follow
+    // Order lives in the owning document's arrays; Other terminals and a helper's tab follow what they follow
     async "tab.move"(params) {
       const { workspace } = await layouts.moveTab(paneIdOf(params, "tab_id"), params["insert_index"]);
       return { type: "tab_list", tabs: (await snapshot()).tabs.filter((candidate) => candidate.workspace_id === workspace) };

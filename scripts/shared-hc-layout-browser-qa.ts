@@ -1,11 +1,11 @@
 /**
- * Shared native layout names (commit 1: rename only), in a real browser against a real Ovis server and a
+ * Shared native layout names and order, in a real browser against a real Ovis server and a
  * real hc of this run's own: a core the Herdr app arranges, seeded with a synthetic `herdr-app` document
- * whose terminals are two shells this script starts. A desktop page and a phone page, plus a writer of
+ * whose terminals are three disposable programs this script starts. A desktop page and a phone page, plus a writer of
  * the document that belongs to neither page, prove both directions: a workspace renamed in Ovis is in
- * the app's raw document, a tab renamed on the phone shows on the desktop, and the app's own writer is
+ * the app's raw document, a tab renamed on the phone shows on the desktop, and the independent writer is
  * read by both pages. The document's opaque fields and an empty tab survive every
- * rename, no `ovis.*` label is written, and no terminal starts or ends.
+ * rename and reorder, no `ovis.*` label is written, and no terminal starts or ends.
  * The independent writer is not the native app: native private-View interoperability is separate QA.
  *
  * Usage:
@@ -13,8 +13,8 @@
  *   OVIS_TEST_HC_BIN=/abs/path/hc bun scripts/shared-hc-layout-browser-qa.ts --baseline
  *
  * `--baseline` is output only: it seeds the same shared document, screenshots the sidebar's and the tab
- * row's menus as the code under test draws them, and prints whether each offers Rename. It asserts no
- * rename works, so an older revision's disabled UI can be recorded without claiming a pass.
+ * row's menus as the code under test draws them, and records names/order offers. It requires ordering
+ * to be absent and performs no mutation, so the earlier UI is recorded without claiming a feature pass.
  *
  * Needs a built web client (built here through ensureBuiltClient) and Chromium (scripts/chrome-path.ts).
  * The core is this run's own: its socket, session, home, XDG folders, cache and tmp, and isolationProblem
@@ -23,11 +23,12 @@
  * Fixtures, documents and screenshots are synthetic; UI_EVIDENCE_DIR keeps the screenshots.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { Browser, Page } from "playwright-core";
-import { ensureEvidenceDir, launchBrowser, saveEvidence, waitUntil, withBrowserPage } from "./browser-page.ts";
+import { isDeepStrictEqual } from "node:util";
+import type { Browser, Page, Request as BrowserRequest, Response as BrowserResponse } from "playwright-core";
+import { ensureEvidenceDir, launchBrowser, saveEvidence, waitForAnimations, waitUntil, withBrowserPage } from "./browser-page.ts";
 import { assetsFor, ensureBuiltClient } from "./built-client.ts";
 import { HcConnection } from "../packages/hc/connection.ts";
 import { spawnHcConnect } from "../apps/host/herdr-core/hc-connect.ts";
@@ -37,11 +38,38 @@ const BASELINE = process.argv.includes("--baseline");
 const WAIT_MS = 30_000;
 const DOC = "herdr-app";
 
+/** Host-only preload: hold one real CAS call, never replace its answer or its raw value. */
+function observeCas(directory: string): void {
+  assert.ok(isAbsolute(directory), "the CAS timing fixture belongs to an absolute isolated root");
+  assert.equal(isolationProblem(process.env, join(directory, "..")), null, "the preloaded host reaches only this run's core");
+  type Call = HcConnection["call"];
+  const descriptor = Object.getOwnPropertyDescriptor(HcConnection.prototype, "call");
+  assert.equal(typeof descriptor?.value, "function", "the observed transport method exists");
+  const call = descriptor!.value as (this: HcConnection, ...args: Parameters<Call>) => ReturnType<Call>;
+  HcConnection.prototype.call = async function (this: HcConnection, ...args: Parameters<typeof call>) {
+    const [method, params] = args;
+    if (method === "doc.set" && "name" in params && params.name === DOC && "version" in params) {
+      appendFileSync(join(directory, "sets.jsonl"), `${JSON.stringify({ version: params.version })}\n`);
+      if (existsSync(join(directory, "arm"))) {
+        rmSync(join(directory, "arm"));
+        writeFileSync(join(directory, "held"), JSON.stringify({ version: params.version }));
+        await waitUntil(() => existsSync(join(directory, "release")), "release the held real CAS", WAIT_MS);
+      }
+    }
+    return call.apply(this, args);
+  } as Call;
+}
+
+const observedCas = process.env["SHARED_LAYOUT_CAS_PROBE"];
+if (observedCas !== undefined) observeCas(observedCas);
+
 /** Synthetic document ids; opaque extensions, mods and empty entries must stay untouched. */
 const SPACE = "synthetic-space";
 const TAB = "synthetic-tab";
 const OTHER_SPACE = "synthetic-other-space";
 const OTHER_TAB = "synthetic-other-tab";
+const NEXT_TAB = "synthetic-next-tab";
+const EMPTY_SPACE = "synthetic-empty-space";
 const DESKTOP_WORKSPACE_NAME = "Reviewed space";
 const PHONE_TAB_NAME = "Reviewed tab";
 const NATIVE_SPACE_NAME = "Native space";
@@ -57,6 +85,7 @@ const evidence = ensureEvidenceDir();
 const screenshots: string[] = [];
 const steps: { action: string; target: string; result: string }[] = [];
 async function screenshot(page: Page, filename: string): Promise<void> {
+  await waitForAnimations(page);
   await saveEvidence(page, evidence, filename);
   if (evidence) screenshots.push(join(evidence, filename));
 }
@@ -71,8 +100,8 @@ function hcBin(): string {
 
 type Child = ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>;
 
-/** The app's document over the two terminals this run started: only a rename may change it. */
-const documentOf = (first: string, second: string): AppDocument => ({
+/** The app's document over this run's three terminals; only names and entry order may change. */
+const documentOf = (first: string, second: string, third: string): AppDocument => ({
   version: "synthetic-document-version",
   windows: [{ id: "synthetic-window", view: { space: SPACE, tab: TAB, zoom: 1.25 } }],
   spaces: [
@@ -85,7 +114,9 @@ const documentOf = (first: string, second: string): AppDocument => ({
     ] },
     { id: OTHER_SPACE, name: "Synthetic other space", folder: "/synthetic/other", tabs: [
       { id: OTHER_TAB, name: "Synthetic other tab", root: { type: "block", id: "synthetic-other", content: { terminal: second } } },
+      { id: NEXT_TAB, name: "Synthetic next tab", mods: { keep: [3, 4] }, root: { type: "block", id: "synthetic-next", content: { terminal: third } } },
     ] },
+    { id: EMPTY_SPACE, name: "Retained empty space", folder: "/synthetic/empty", tabs: [] },
   ],
 });
 
@@ -93,6 +124,8 @@ const workspaceRow = (id: string) => `.workspace-group[data-workspace=${JSON.str
 const paneSlot = (pane: string) => `[data-layout-pane=${JSON.stringify(pane)}]`;
 const menu = (page: Page) => page.locator(".row-sheet, .row-menu");
 const tabRow = (page: Page) => page.locator(".tab-strip [role=tab]");
+const shownWorkspaces = (page: Page) => page.locator(".workspace-group[data-workspace]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-workspace")).filter((id) => id === "synthetic-space" || id === "synthetic-other-space"));
+const shownTabs = (page: Page) => tabRow(page).evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-tab-id")));
 
 /** The pages are ready when their own connection is live, the roster is in and the pane is drawn. */
 async function ready(page: Page, label: string, pane: string): Promise<void> {
@@ -166,25 +199,28 @@ async function selectWorkspace(page: Page, phone: boolean, id: string): Promise<
  * Whether the code under test offers each rename, read from the menus themselves: the baseline records
  * an older revision's UI this way, and asserts nothing about a rename happening.
  */
-async function offers(page: Page): Promise<{ workspace: boolean; tab: boolean }> {
+async function offers(page: Page, prefix = "shared-layout-baseline"): Promise<{ workspace: boolean; tab: boolean; reorderWorkspace: boolean; reorderTab: boolean }> {
   await showSidebar(page, false);
+  const reorderWorkspace = (await page.locator(`${workspaceRow(SPACE)} .workspace-select`).first().getAttribute("aria-keyshortcuts"))?.includes("Alt+ArrowDown") === true;
   await page.locator(`${workspaceRow(SPACE)} .workspace-select`).first().hover();
   const more = page.locator(`${workspaceRow(SPACE)} .row-menu-toggle`);
   await more.waitFor({ state: "visible", timeout: WAIT_MS });
   await more.click();
   await menu(page).waitFor({ timeout: WAIT_MS });
   const workspace = (await menu(page).getByText("Rename workspace", { exact: true }).count()) > 0;
-  await saveEvidence(page, evidence, "shared-names-baseline-workspace-menu.png");
+  await screenshot(page, `${prefix}-workspace-menu.png`);
   await page.keyboard.press("Escape");
   await menu(page).waitFor({ state: "detached", timeout: WAIT_MS });
+  await selectWorkspace(page, false, OTHER_SPACE);
   const name = (await tabRow(page).first().textContent())?.trim() ?? "";
   await tabRow(page).first().click({ button: "right" });
   await page.getByRole("menu").waitFor({ timeout: WAIT_MS });
   const tab = (await page.getByRole("menuitem", { name: "Rename tab", exact: true }).count()) > 0;
+  const reorderTab = (await page.getByRole("menuitem", { name: "Move tab right", exact: true }).count()) > 0;
   assert.ok(name !== "", "the shown tab has a name");
-  await saveEvidence(page, evidence, "shared-names-baseline-tab-menu.png");
+  await screenshot(page, `${prefix}-tab-menu.png`);
   await page.keyboard.press("Escape");
-  return { workspace, tab };
+  return { workspace, tab, reorderWorkspace, reorderTab };
 }
 
 async function main(): Promise<void> {
@@ -192,7 +228,11 @@ async function main(): Promise<void> {
   const clientDist = await ensureBuiltClient("shared-hc-layout-browser-qa");
   const scratch = mkdtempSync(join(process.env["TMPDIR"] || tmpdir(), "slq-"));
   const core = new IsolatedCore(bin, coreFolder(scratch));
+  const cas = join(core.root, "cas-probe");
+  const releaseHolds: (() => void)[] = [];
+  let muteDesktopPushes = false;
   for (const sub of ["xdg-cache", "xdg-tmp", "state"]) mkdirSync(join(core.root, sub), { recursive: true, mode: 0o700 });
+  mkdirSync(cas, { recursive: true, mode: 0o700 });
   // the core and the host run with these alone: no HC_*, HOME or XDG_* of this process's
   const env = {
     ...core.env,
@@ -207,6 +247,7 @@ async function main(): Promise<void> {
     OVIS_ASSETS: assetsFor(clientDist, scratch),
     OVIS_ACCOUNT_SERVICE_URL: "off",
     OVIS_TELEMETRY: "0",
+    SHARED_LAYOUT_CAS_PROBE: cas,
     HOST: "127.0.0.1",
     PORT: "0",
   };
@@ -236,13 +277,112 @@ async function main(): Promise<void> {
       await step();
     } catch (error) {
       await capture(what, page);
+      muteDesktopPushes = false;
+      for (const release of releaseHolds) release();
       throw error;
+    }
+  };
+
+  /** Lose only the real accepted HTTP answer, with a queued undo and no usable push snapshot. */
+  const unknownUndo = async (desktop: Page, phone: Page, errors: string[], expected: AppDocument): Promise<void> => {
+    const before = await native!.call("doc.get", { name: DOC });
+    assert.deepEqual(before.value, expected, "unknown-outcome fixture starts from independently known raw data");
+    const acceptedValue = structuredClone(expected);
+    acceptedValue.spaces = [acceptedValue.spaces[1]!, acceptedValue.spaces[2]!, acceptedValue.spaces[0]!];
+    const undoValue = structuredClone(expected);
+    undoValue.spaces = [undoValue.spaces[2]!, undoValue.spaces[0]!, undoValue.spaces[1]!];
+    const drop = Promise.withResolvers<void>();
+    const reads = Promise.withResolvers<void>();
+    const release = (): void => { drop.resolve(); reads.resolve(); muteDesktopPushes = false; };
+    releaseHolds.push(release);
+    const posts: BrowserRequest[] = [];
+    const currentReads = new Set<BrowserRequest>();
+    const timeline: string[] = [];
+    const movePath = "**/api/workspace/move";
+    const sessionPath = (url: URL): boolean => url.pathname === "/api/session";
+    let lost = false;
+    let receivedStatus = 0;
+    let responseCount = 0;
+    let earlyPost = false;
+    let interceptFirst = true;
+    const errorStart = errors.length;
+    const onRequest = (request: BrowserRequest): void => {
+      if (request.method() !== "POST" || !request.url().endsWith("/api/workspace/move")) return;
+      posts.push(request);
+      timeline.push(`move-request-${posts.length}`);
+      if (posts.length > 1 && responseCount === 0) earlyPost = true;
+    };
+    const onResponse = (response: BrowserResponse): void => {
+      if (currentReads.has(response.request())) {
+        responseCount++;
+        timeline.push("current-read-response");
+      }
+    };
+    desktop.on("request", onRequest);
+    desktop.on("response", onResponse);
+    muteDesktopPushes = true;
+    await desktop.route(sessionPath, async (route) => {
+      if (lost) { currentReads.add(route.request()); timeline.push("current-read-request"); }
+      await reads.promise;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+    });
+    await desktop.route(movePath, async (route) => {
+      if (!interceptFirst) { await route.continue(); return; }
+      interceptFirst = false;
+      const response = await route.fetch();
+      receivedStatus = response.status();
+      timeline.push("real-write-answered-server-side");
+      await drop.promise;
+      lost = true;
+      timeline.push("accepted-answer-dropped");
+      await route.abort("failed");
+    });
+    try {
+      await desktop.locator(`${workspaceRow(SPACE)} .workspace-select`).first().press("Alt+ArrowDown");
+      await waitUntil(() => receivedStatus !== 0, "the real server answered the held workspace move", WAIT_MS);
+      assert.equal(receivedStatus, 200, "the real host accepted the move before its answer was lost");
+      const applied = await native!.call("doc.get", { name: DOC });
+      assert.equal(applied.version, before.version + 1);
+      assert.deepEqual(applied.value, acceptedValue, "the supposedly lost move really reached native persistence");
+      await waitUntil(async () => JSON.stringify(await shownWorkspaces(desktop)) === JSON.stringify([OTHER_SPACE, SPACE]), "the first local order is optimistic", WAIT_MS);
+      await desktop.locator(`${workspaceRow(SPACE)} .workspace-select`).first().press("Alt+ArrowUp");
+      await waitUntil(async () => JSON.stringify(await shownWorkspaces(desktop)) === JSON.stringify([SPACE, OTHER_SPACE]), "the undo is queued while the first answer is held", WAIT_MS);
+      drop.resolve();
+      // The failed first intent was superseded. Waiting for a latest-intent error here
+      // would hold the recovery read until that read itself times out.
+      await waitUntil(() => currentReads.size > 0, "the failed batch actively reads current order", WAIT_MS);
+      assert.equal(posts.length, 1, "queued undo has not been planned from cached geometry");
+      assert.equal((await native!.call("doc.get", { name: DOC })).version, before.version + 1, "loss causes no automatic replay");
+      await screenshot(desktop, "shared-order-unknown-awaiting-read.png");
+      reads.resolve();
+      await waitUntil(async () => (await native!.call("doc.get", { name: DOC })).version === before.version + 2, "one undo is planned after the actual current read", WAIT_MS);
+      const undone = await native!.call("doc.get", { name: DOC });
+      assert.deepEqual(undone.value, undoValue, "the queued undo restores visible order, keeping every raw entry intact");
+      assert.equal(posts.length, 2, "one accepted move and one undo, never a resend of the lost request");
+      assert.equal(earlyPost, false, "no second POST preceded a real current-read response");
+      assert.ok(timeline.indexOf("current-read-response") < timeline.indexOf("move-request-2"), "browser network events prove read-before-recovery order");
+      for (const page of [desktop, phone]) await waitUntil(async () => JSON.stringify(await shownWorkspaces(page)) === JSON.stringify([SPACE, OTHER_SPACE]), "both pages converge after the unknown-outcome recovery", WAIT_MS);
+      const injected = errors.slice(errorStart);
+      assert.ok(injected.length <= 1 && injected.every((message) => message === "console: Failed to load resource: net::ERR_FAILED"), `only the deliberately lost HTTP answer may add a console error: ${JSON.stringify(injected)}`);
+      // This exact asserted fault is part of the evidence; every unrelated console/page error stays fatal.
+      errors.splice(errorStart, injected.length);
+      await screenshot(desktop, "shared-order-unknown-recovered.png");
+      steps.push({ action: "accepted answer lost with queued undo", target: SPACE, result: `two real writes; no resend; ${timeline.join(" → ")}; expected console fault ${JSON.stringify(injected)}` });
+      await native!.call("doc.set", { name: DOC, value: expected, version: undone.version });
+      assert.deepEqual((await native!.call("doc.get", { name: DOC })).value, expected, "independent fixture restoration changes order only");
+    } finally {
+      release();
+      await desktop.unroute(movePath);
+      await desktop.unroute(sessionPath);
+      desktop.off("request", onRequest);
+      desktop.off("response", onResponse);
     }
   };
 
   try {
     await core.start();
-    const child = Bun.spawn([process.execPath, "apps/host/index.ts"], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, "--preload", import.meta.path, "apps/host/index.ts"], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     host = child;
     origin = await new Promise<string>((resolve, reject) => {
       let text = "";
@@ -258,13 +398,14 @@ async function main(): Promise<void> {
       void (async () => { for await (const bytes of child.stderr) process.stderr.write(bytes); })();
     });
     native = new HcConnection(() => spawnHcConnect(bin, env));
-    // the two terminals the app's document places, labeled as the app labels its own
+    // The fixture terminals are labeled as the app labels its own.
     const first = (await native.call("terminal.run", { argv: ["/bin/cat"], cwd: core.root, labels: { "herdr.space": SPACE, "herdr.tab": TAB } })).address;
     const second = (await native.call("terminal.run", { argv: ["/bin/cat"], cwd: core.root, labels: { "herdr.space": OTHER_SPACE, "herdr.tab": OTHER_TAB } })).address;
-    const seeded = documentOf(first, second);
+    const third = (await native.call("terminal.run", { argv: ["/bin/cat"], cwd: core.root, labels: { "herdr.space": OTHER_SPACE, "herdr.tab": NEXT_TAB } })).address;
+    const seeded = documentOf(first, second, third);
     await native.call("doc.set", { name: DOC, value: seeded, version: (await native.call("doc.get", { name: DOC })).version });
     const at = await native.call("doc.get", { name: DOC });
-    console.log("PROCESS host pid", child.pid, "panes", first, second, "seeded doc version", at.version);
+    console.log("PROCESS host pid", child.pid, "panes", first, second, third, "seeded doc version", at.version);
     core.pids.push(...(await corePids(bin, core.env)).filter((pid) => !core.pids.includes(pid)));
 
     browser = await launchBrowser();
@@ -278,15 +419,36 @@ async function main(): Promise<void> {
       url: `${origin}/?pane=${encodeURIComponent(pane)}&view=terminal`,
       consoleErrors: true,
       checkErrors: "shared names: no page errors",
+      beforeGoto: async (page: Page) => {
+        page.on("response", (response) => {
+          if (response.status() >= 400) console.error("HTTP_ERROR", response.status(), response.request().method(), response.url());
+        });
+        if (phone) return;
+        await page.routeWebSocket("**/*", (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => { if (!muteDesktopPushes) socket.send(message); });
+        });
+      },
     });
 
     // the desktop page stays open while the phone's runs: two clients of one core, each with its own errors
-    await withBrowserPage(opened, pageOptions(false, first), async ({ page: desktop }) => {
+    await withBrowserPage(opened, pageOptions(false, first), async ({ page: desktop, errors: desktopErrors }) => {
       await onPage("desktop", desktop, async () => {
         await ready(desktop, "desktop", first);
         if (BASELINE) {
           const offer = await offers(desktop);
-          console.log("BASELINE desktop · workspace menu offers Rename:", offer.workspace, "· tab menu offers Rename:", offer.tab);
+          console.log("BASELINE desktop offers", JSON.stringify(offer));
+          assert.equal(offer.reorderWorkspace, false, "the before-C2 client offers no shared workspace ordering");
+          assert.equal(offer.reorderTab, false, "the before-C2 client offers no shared tab ordering");
+          await withBrowserPage(opened, pageOptions(true, second), async ({ page: phone }) => {
+            await onPage("baseline-phone", phone, async () => {
+              await ready(phone, "baseline phone", second);
+              await phone.getByRole("button", { name: "Actions for Synthetic other tab", exact: true }).tap();
+              await menu(phone).waitFor({ timeout: WAIT_MS });
+              assert.equal(await menu(phone).getByText("Move tab right", { exact: true }).count(), 0, "the before-C2 phone offers no shared tab ordering");
+              await screenshot(phone, "shared-layout-baseline-phone-tab-menu.png");
+            });
+          });
           return;
         }
         await withBrowserPage(opened, pageOptions(true, second), async ({ page: phone }) => {
@@ -295,6 +457,7 @@ async function main(): Promise<void> {
             await screenshot(desktop, "shared-names-before-desktop.png");
             await screenshot(phone, "shared-names-before-phone.png");
             steps.push({ action: "open", target: "desktop and phone", result: "live isolated roster and actual panes rendered" });
+            assert.deepEqual(await offers(desktop, "shared-order-enabled"), { workspace: true, tab: true, reorderWorkspace: true, reorderTab: true }, "names and order controls are offered without pane arrangement");
 
             // direction 1: the desktop renames the workspace; the phone and the app's raw document see it
             const beforeWorkspace = await native!.call("doc.get", { name: DOC });
@@ -340,6 +503,138 @@ async function main(): Promise<void> {
             steps.push({ action: "independent doc.set", target: SPACE, result: "both pages observed external names while keeping Ovis's tab name" });
             console.log("PASS an independent writer renamed a space; both pages show it and the tab Ovis renamed");
 
+            const beforeOrders = structuredClone(expected);
+            const beforeWorkspaceOrder = await native!.call("doc.get", { name: DOC });
+            await desktop.locator(`${workspaceRow(SPACE)} .workspace-select`).first().press("Alt+ArrowDown");
+            expected.spaces = [expected.spaces[1]!, expected.spaces[2]!, expected.spaces[0]!];
+            await waitUntil(async () => JSON.stringify(((await native!.call("doc.get", { name: DOC })).value as AppDocument).spaces.map((space) => space.id)) === JSON.stringify([OTHER_SPACE, EMPTY_SPACE, SPACE]), "desktop: native workspace insertion boundary persisted", WAIT_MS);
+            const afterWorkspaceOrder = await native!.call("doc.get", { name: DOC });
+            assert.equal(afterWorkspaceOrder.version, beforeWorkspaceOrder.version + 1, "one workspace move is one document write");
+            assert.deepEqual(afterWorkspaceOrder.value, expected, "only the requested native workspace moved, including retained empty entries");
+            await waitUntil(async () => JSON.stringify(await shownWorkspaces(phone)) === JSON.stringify([OTHER_SPACE, SPACE]), "phone follows desktop workspace order", WAIT_MS);
+            await screenshot(desktop, "shared-order-workspace-desktop.png");
+            await screenshot(phone, "shared-order-workspace-phone.png");
+            steps.push({ action: "reorder workspace", target: SPACE, result: "desktop Alt+Down persisted once and phone observed the order" });
+
+            const beforeTabOrder = await native!.call("doc.get", { name: DOC });
+            await phone.getByRole("button", { name: `Actions for ${PHONE_TAB_NAME}`, exact: true }).tap();
+            await menu(phone).waitFor({ timeout: WAIT_MS });
+            await screenshot(phone, "shared-order-phone-tab-menu.png");
+            await menu(phone).getByText("Move tab right", { exact: true }).tap();
+            const other = expected.spaces[0]!;
+            other.tabs = [other.tabs[1]!, other.tabs[0]!];
+            await waitUntil(async () => ((await native!.call("doc.get", { name: DOC })).value as AppDocument).spaces[0]!.tabs[0]!.id === NEXT_TAB, "phone: native tab boundary persisted", WAIT_MS);
+            const afterTabOrder = await native!.call("doc.get", { name: DOC });
+            assert.equal(afterTabOrder.version, beforeTabOrder.version + 1, "one tab move is one document write");
+            assert.deepEqual(afterTabOrder.value, expected, "the raw tab entries moved intact without pane edits");
+            await waitUntil(async () => JSON.stringify(await shownTabs(desktop)) === JSON.stringify([NEXT_TAB, OTHER_TAB]), "desktop follows phone tab order", WAIT_MS);
+            await screenshot(desktop, "shared-order-tab-desktop.png");
+            await screenshot(phone, "shared-order-tab-phone.png");
+            steps.push({ action: "reorder tab", target: OTHER_TAB, result: "phone menu persisted once and desktop observed the order" });
+
+            const beforePeerOrder = await native!.call("doc.get", { name: DOC });
+            const peerOrder = structuredClone(beforePeerOrder.value) as AppDocument;
+            peerOrder.spaces = [peerOrder.spaces[2]!, peerOrder.spaces[0]!, peerOrder.spaces[1]!];
+            const peerTabs = peerOrder.spaces[1]!.tabs;
+            peerOrder.spaces[1]!.tabs = [peerTabs[1]!, peerTabs[0]!];
+            await native!.call("doc.set", { name: DOC, value: peerOrder, version: beforePeerOrder.version });
+            expected.spaces = beforeOrders.spaces;
+            assert.deepEqual((await native!.call("doc.get", { name: DOC })).value, expected, "independent order changes retain all names and opaque fields");
+            for (const page of [desktop, phone]) {
+              await waitUntil(async () => JSON.stringify(await shownWorkspaces(page)) === JSON.stringify([SPACE, OTHER_SPACE]), "both pages follow independent workspace order", WAIT_MS);
+              await waitUntil(async () => JSON.stringify(await shownTabs(page)) === JSON.stringify([OTHER_TAB, NEXT_TAB]), "both pages follow independent tab order", WAIT_MS);
+            }
+            await screenshot(desktop, "shared-order-peer-desktop.png");
+            await screenshot(phone, "shared-order-peer-phone.png");
+            steps.push({ action: "independent order", target: "native arrays", result: "both pages converged without a local order overlay" });
+
+            await phone.getByRole("button", { name: `Actions for ${PHONE_TAB_NAME}`, exact: true }).tap();
+            await waitUntil(async () => await phone.getByText("Move tab right", { exact: true }).count() === 1, "the phone's completed move releases its gate after peer convergence");
+            await screenshot(phone, "shared-order-ready-phone-menu.png");
+            await phone.keyboard.press("Escape");
+            steps.push({ action: "confirm move lifecycle", target: "phone tab menu", result: "ordering is offered again after the completed move and independent order" });
+
+            // Exercise the actual sort action, not a stub or an already-sorted no-op.
+            const unsorted = structuredClone(expected);
+            unsorted.spaces = [unsorted.spaces[1]!, unsorted.spaces[2]!, unsorted.spaces[0]!];
+            await native!.call("doc.set", { name: DOC, value: unsorted, version: (await native!.call("doc.get", { name: DOC })).version });
+            for (const page of [desktop, phone]) await waitUntil(async () => JSON.stringify(await shownWorkspaces(page)) === JSON.stringify([OTHER_SPACE, SPACE]), "both clients see the genuinely unsorted fixture", WAIT_MS);
+            const beforeSort = await native!.call("doc.get", { name: DOC });
+            const paletteErrorsStart = desktopErrors.length;
+            const pluginUrl = `${origin}/api/plugins/actions`;
+            const pluginReply = desktop.waitForResponse((response) => response.url() === pluginUrl);
+            const pluginConsole = desktop.waitForEvent("console", {
+              predicate: (message) => message.type() === "error" && message.location().url === pluginUrl,
+            });
+            await desktop.keyboard.press("Control+Shift+K");
+            await desktop.getByRole("dialog", { name: "Command palette", exact: true }).waitFor();
+            // The existing palette probes plugins, which hc explicitly does not implement.
+            // Prove the actual refusal and its exact console event; never ignore arbitrary 404s.
+            const refusal = await pluginReply;
+            assert.equal(refusal.status(), 404);
+            const refusalBody = await refusal.json() as { error: { code: string; message: string } };
+            assert.equal(refusalBody.error.code, "unsupported");
+            assert.match(refusalBody.error.message, /^plugin\.(?:list|action\.list) is not available on herdr-core$/);
+            const refusalConsole = `console: ${(await pluginConsole).text()}`;
+            assert.equal(refusalConsole, "console: Failed to load resource: the server responded with a status of 404 (Not Found)");
+            const refusalIndex = desktopErrors.indexOf(refusalConsole, paletteErrorsStart);
+            assert.ok(refusalIndex >= paletteErrorsStart, "the captured console event belongs to the verified plugin refusal");
+            desktopErrors.splice(refusalIndex, 1);
+            steps.push({ action: "palette's optional plugin probe", target: "/api/plugins/actions", result: `real 404 ${JSON.stringify(refusalBody)}; exact URL-bound console event ${JSON.stringify(refusalConsole)}; every other error remains fatal` });
+            await desktop.getByRole("searchbox", { name: "Search panes and actions", exact: true }).fill("Sort workspaces by name");
+            await desktop.getByRole("option", { name: "Sort workspaces by name", exact: true }).click();
+            await waitUntil(async () => (await native!.call("doc.get", { name: DOC })).version === beforeSort.version + 1, "sort persists one actual move", WAIT_MS);
+            const sorted = await native!.call("doc.get", { name: DOC });
+            const anotherValidSort = structuredClone(expected);
+            anotherValidSort.spaces = [anotherValidSort.spaces[2]!, anotherValidSort.spaces[0]!, anotherValidSort.spaces[1]!];
+            assert.ok(isDeepStrictEqual(sorted.value, expected) || isDeepStrictEqual(sorted.value, anotherValidSort), "either minimal single-source sort retains the entire raw entries and empty space");
+            for (const page of [desktop, phone]) await waitUntil(async () => JSON.stringify(await shownWorkspaces(page)) === JSON.stringify([SPACE, OTHER_SPACE]), "both clients show actual name-sorted native order", WAIT_MS);
+            await screenshot(desktop, "shared-order-sort-desktop.png");
+            await screenshot(phone, "shared-order-sort-phone.png");
+            steps.push({ action: "sort workspaces by name", target: "real command palette action", result: "unsorted native order sorted by one real write; both clients and all raw entries agree" });
+            expected.spaces[0]!.name = "Ready native space";
+            await native!.call("doc.set", { name: DOC, value: expected, version: sorted.version });
+            for (const page of [desktop, phone]) await workspaceNamed(page, "sort fixture restored", SPACE, "Ready native space");
+
+            // Only timing is instrumented: the competing value and stale-token rejection are real hc.
+            const versions = (): number[] => existsSync(join(cas, "sets.jsonl"))
+              ? readFileSync(join(cas, "sets.jsonl"), "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { version: number }).version)
+              : [];
+            const beforeConflict = await native!.call("doc.get", { name: DOC });
+            const setsBefore = versions().length;
+            const releaseCas = (): void => { writeFileSync(join(cas, "release"), "release"); };
+            releaseHolds.push(releaseCas);
+            writeFileSync(join(cas, "arm"), "hold the next real herdr-app CAS");
+            await desktop.locator(`${workspaceRow(SPACE)} .workspace-select`).first().press("Alt+ArrowDown");
+            await waitUntil(() => existsSync(join(cas, "held")), "the actual host captured a CAS token before sending it", WAIT_MS);
+            assert.equal((JSON.parse(readFileSync(join(cas, "held"), "utf8")) as { version: number }).version, beforeConflict.version);
+            const competitor = structuredClone(expected);
+            competitor.spaces[1]!.name = "Concurrent peer space";
+            await native!.call("doc.set", { name: DOC, value: competitor, version: beforeConflict.version });
+            expected.spaces[1]!.name = "Concurrent peer space";
+            const reapplied = structuredClone(expected);
+            reapplied.spaces = [reapplied.spaces[1]!, reapplied.spaces[2]!, reapplied.spaces[0]!];
+            releaseCas();
+            await waitUntil(async () => (await native!.call("doc.get", { name: DOC })).version === beforeConflict.version + 2, "one real stale CAS is reapplied with a fresh token", WAIT_MS);
+            assert.deepEqual(versions().slice(setsBefore), [beforeConflict.version, beforeConflict.version + 1], "exactly two real CAS attempts, never a third");
+            assert.deepEqual((await native!.call("doc.get", { name: DOC })).value, reapplied, "reapply retains the competitor's field and every unrelated raw value");
+            for (const page of [desktop, phone]) {
+              await workspaceNamed(page, "peer conflict", OTHER_SPACE, "Concurrent peer space");
+              await waitUntil(async () => JSON.stringify(await shownWorkspaces(page)) === JSON.stringify([OTHER_SPACE, SPACE]), "both clients refresh after the genuine CAS conflict", WAIT_MS);
+            }
+            await screenshot(desktop, "shared-order-conflict-refreshed.png");
+            steps.push({ action: "genuine CAS conflict and refresh", target: DOC, result: `real tokens ${versions().slice(setsBefore).join(" → ")}; peer rename retained; both clients refreshed; no third attempt` });
+            expected.spaces[0]!.name = "Recovery native space";
+            await native!.call("doc.set", { name: DOC, value: expected, version: beforeConflict.version + 2 });
+            for (const page of [desktop, phone]) {
+              await workspaceNamed(page, "recovery fixture restored", SPACE, "Recovery native space");
+              await waitUntil(async () => JSON.stringify(await shownWorkspaces(page)) === JSON.stringify([SPACE, OTHER_SPACE]), "both clients see the recovery fixture's starting order", WAIT_MS);
+            }
+
+            const beforeUnknownSets = versions().length;
+            await unknownUndo(desktop, phone, desktopErrors, expected);
+            assert.equal(versions().length - beforeUnknownSets, 2, "unknown answer means one move and one qualified undo, not a hidden CAS resend");
+
             // Opaque fixture extensions are not native private View; no label or terminal changed.
             const final = (await native!.call("doc.get", { name: DOC })).value as AppDocument;
             assert.deepEqual(final.windows, seeded.windows, "opaque window extensions stay unchanged");
@@ -347,13 +642,14 @@ async function main(): Promise<void> {
             assert.deepEqual(final.spaces[0]!.mods, { keep: true }, "the space's mods are kept");
             assert.deepEqual(final.spaces[0]!.tabs[0]!.mods, ["keep"], "the tab's mods are kept");
             assert.deepEqual(final.spaces[0]!.tabs[1], seeded.spaces[0]!.tabs[1], "the empty tab is kept");
-            for (const terminal of [first, second]) {
+            assert.deepEqual(final, expected, "the complete raw document matches the independently retained expected value");
+            for (const terminal of [first, second, third]) {
               const record = await native!.call("terminal.get", { terminal });
               assert.deepEqual(Object.keys(record.labels ?? {}).filter((key) => key.startsWith("ovis.")), [], `no ovis.* label is written on ${terminal}`);
               assert.equal(record.state, "live", `${terminal} still runs`);
             }
             const listed = await native!.call("terminal.list", {});
-            assert.equal(listed.terminals.length, 2, "no terminal was started or ended by a rename");
+            assert.equal(listed.terminals.length, 3, "no terminal was started or ended by names or order changes");
             await screenshot(desktop, "shared-names-final-desktop.png");
             await screenshot(phone, "shared-names-final-phone.png");
             steps.push({ action: "verify preservation", target: "raw document and terminals", result: "opaque extensions and empty entries kept; no ovis.* labels or terminal lifecycle changes" });
@@ -363,13 +659,15 @@ async function main(): Promise<void> {
       });
     });
     if (BASELINE) {
-      console.log("BASELINE recorded the menus as the code under test draws them; it asserts no rename and reports no pass");
-    } else console.log("PASS desktop/phone renames and independent writes converge, preserving the raw document's other fields");
+      console.log("BASELINE recorded ordering-disabled menus; no mutation and no feature pass claimed");
+    } else console.log("PASS desktop/phone names, order and independent writes converge, preserving every other raw field");
   } catch (error) {
     failure = { error };
   }
   {
     const cleanupFailures: unknown[] = [];
+    muteDesktopPushes = false;
+    for (const release of releaseHolds) release();
     const bounded = async (work: Promise<unknown>, ms: number, what: string): Promise<void> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not finish in ${ms} ms`)), ms); });
@@ -404,4 +702,4 @@ async function main(): Promise<void> {
   if (evidence && !BASELINE) writeFileSync(join(evidence, `shared-layout-automation-${process.pid}.json`), JSON.stringify({ schemaVersion: 1, kind: "browser-automation", status: "passed", steps, screenshots, cleanup: "isolated host/browser/core stopped cleanly" }, null, 2));
 }
 
-await main();
+if (import.meta.main) await main();

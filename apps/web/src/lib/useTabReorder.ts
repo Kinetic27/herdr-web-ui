@@ -15,8 +15,8 @@ export interface TabDragOut {
 
 /**
  * Herdr's next snapshot owns the actual order.
- * `fixed`: the order is not this client's to change (the Herdr app's window lays the PC out,
- * lib/machineContext.tsx AppLayoutContext): no insertion line and no move, as among one tab; a
+ * `fixed`: the PC does not offer reorder, or the caller's current guards forbid it
+ * (lib/machineContext.tsx AppLayoutContext): no insertion line and no move, as among one tab; a
  * drag can still leave the strip (`outside`).
  */
 export function useTabReorder({ owner, tabs, strip, moveTab, failed, stale, outside, fixed = false }: {

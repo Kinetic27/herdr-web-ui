@@ -14,14 +14,19 @@ import { usageCounters } from "../lib/usageCounters.ts";
 import { inactiveSidebarFilter, type SidebarFilter } from "../lib/sidebarFilter.ts";
 import { SidebarFilterProvider } from "../lib/sidebarFilterContext.ts";
 import { currentSidebarPins, setSidebarPins } from "../lib/sidebarPins.ts";
+import { HOLD_MS } from "../lib/touchReorder.ts";
 import { ReorderCoordinator } from "../lib/workspaceOrder.ts";
 import { MachineSidebar } from "./MachineSidebar.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 
 const TUI = appLayoutOf({ version: "0.9.5", protocol: 22 });
 const APP_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core" });
-const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: true, move: true, arrange: true, worktrees: true } });
-const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: false, arrange: false, worktrees: false } });
+const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: true, split: true, move: true, arrange: true, worktrees: true } });
+// names and workspace order are the shared document's, while every pane call stays the Herdr app's
+const SHARED_ORDER_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false } });
+const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: false, split: false, move: false, arrange: false, worktrees: false } });
+// a core that arranges panes but never said `reorder`: its order stays the app's, never read from `arrange`
+const ARRANGED_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: false, split: false, move: false, arrange: true, worktrees: false } });
 
 const worktree = (linked: boolean) => ({ is_linked_worktree: linked, repo_key: "r", repo_name: "r", checkout_path: "/test-project" }) as WorkspaceInfo["worktree"];
 const workspace = (id: string, tree: WorkspaceInfo["worktree"] = null): WorkspaceInfo =>
@@ -86,6 +91,53 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
   };
   const row = (id: string) => page.one(`[data-pane="${id}:p"]`);
   const keyPress = (key: string, altKey: boolean) => new window.KeyboardEvent("keydown", { key, altKey, bubbles: true, cancelable: true });
+  // a browser drag: the row sets its own payload, and the row under it reads that payload back
+  const dragTo = async (from: string, to: string): Promise<void> => {
+    const held = new Map<string, string>();
+    const dataTransfer = { effectAllowed: "none", dropEffect: "none", types: [] as string[],
+      setData: (type: string, value: string) => { held.set(type, value); if (!dataTransfer.types.includes(type)) dataTransfer.types.push(type); },
+      getData: (type: string) => held.get(type) ?? "" };
+    const dragged = (type: string): Event => {
+      const event = new window.Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+      return event;
+    };
+    await act(async () => { row(from).dispatchEvent(dragged("dragstart")); });
+    await act(async () => { page.one(`li[data-workspace="${to}"]`).dispatchEvent(dragged("dragover")); });
+    await act(async () => { page.one(`li[data-workspace="${to}"]`).dispatchEvent(dragged("drop")); });
+  };
+  // a phone's long press: the row lifts under the finger, follows it, and drops onto the row it is over
+  const touchMoving = async (rowId: string, to: string): Promise<{ lifted: boolean }> => {
+    const held = page.one<HTMLElement>(`li[data-workspace="${rowId}"]`);
+    const under = page.one<HTMLElement>(`li[data-workspace="${to}"]`);
+    // one row above the other, so a finger moved down from the first is over the second
+    held.getBoundingClientRect = () => new page.window.DOMRect(0, 0, 200, 20);
+    under.getBoundingClientRect = () => new page.window.DOMRect(0, 20, 200, 20);
+    const stroke = (type: string, y: number): Event => {
+      const event = new window.Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "touches", { value: type === "touchend" ? [] : [{ clientX: 10, clientY: y }] });
+      return event;
+    };
+    // the press's own hold, kept until the test runs it: the lift comes at the delay the row asked for, and no wait sets the pace
+    const holds: (() => void)[] = [];
+    const later = page.window.setTimeout.bind(page.window);
+    const timers = spyOn(page.window, "setTimeout").mockImplementation((((run: () => void, ms?: number) => {
+      if (ms === HOLD_MS) { holds.push(run); return 0; }
+      return later(run, ms);
+    })) as unknown as typeof page.window.setTimeout);
+    try {
+      await act(async () => { held.querySelector(".workspace-select")!.dispatchEvent(stroke("touchstart", 10)); });
+      // the hold that lifts the row, then the finger moving down onto the second
+      expect(holds).toHaveLength(1);
+      await act(async () => { for (const run of holds.splice(0)) run(); });
+      await act(async () => { held.dispatchEvent(stroke("touchmove", 30)); });
+      const lifted = held.classList.contains("is-lifted");
+      await act(async () => { held.dispatchEvent(stroke("touchend", 30)); });
+      return { lifted };
+    } finally {
+      timers.mockRestore();
+    }
+  };
   const confirmButton = () => document.querySelector<HTMLButtonElement>(".confirm-dialog .btn-danger");
   const confirm = () => act(async () => {
     const button = confirmButton();
@@ -201,7 +253,7 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
         ],
       };
       await draw(named, NAMES_ONLY_CORE, true, { selectedPaneId: "root:p" });
-      // the row's own order and New tab stay, the worktree actions do not: Ovis starts none where the app arranges them
+      // the row's New tab stays, the worktree actions do not: Ovis starts none where the app arranges them
       expect(await menuOf("root")).toEqual(["pin-workspace", "new-tab", "rename-workspace", "session-history", "close", "fold"]);
       expect(await menuOf("child")).toEqual(["pin-workspace", "new-tab", "rename-workspace", "session-history", "close"]);
 
@@ -219,6 +271,13 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
     } finally {
       fetch.mockRestore();
     }
+  });
+
+  it("offers a shared-order core PC's rows their rename and order without the worktree actions, which stay the app's", async () => {
+    await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), SHARED_ORDER_CORE);
+    // names and order are shared; New worktree and Delete worktree stay out, as does New tab (the device is not driving)
+    expect(await menuOf("root")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close", "fold"]);
+    expect(await menuOf("child")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close"]);
   });
 
   it("offers no rename for a core's Other terminals, which has no name to change (#2806)", async () => {
@@ -662,6 +721,68 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
     expect(reorder.mock.calls[0]![2]).toEqual(["b", "a"]);
   });
 
+  it("moves a shared-order core PC's rows with Alt+arrows, its panes still the Herdr app's", async () => {
+    const coordinator = await draw(roster([workspace("a"), workspace("b")]), SHARED_ORDER_CORE);
+    const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
+    expect(row("a").getAttribute("draggable")).toBe("true");
+    expect(row("a").getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown");
+    await act(async () => row("a").dispatchEvent(keyPress("ArrowDown", true)));
+    expect(reorder).toHaveBeenCalledTimes(1);
+    expect(reorder.mock.calls[0]![1]).toEqual(["a", "b"]);
+    expect(reorder.mock.calls[0]![2]).toEqual(["b", "a"]);
+  });
+
+  it("moves a shared-order core PC's rows by dragging one onto the row below", async () => {
+    const coordinator = await draw(roster([workspace("a"), workspace("b")]), SHARED_ORDER_CORE);
+    const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
+    await dragTo("a", "b");
+    expect(reorder).toHaveBeenCalledTimes(1);
+    expect(reorder.mock.calls[0]![1]).toEqual(["a", "b"]);
+    expect(reorder.mock.calls[0]![2]).toEqual(["b", "a"]);
+  });
+
+  it("lifts a shared-order core PC's row on a long press and drops it onto the row it is over", async () => {
+    const coordinator = await draw(roster([workspace("a"), workspace("b")]), SHARED_ORDER_CORE);
+    const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
+    expect((await touchMoving("a", "b")).lifted).toBe(true);
+    expect(reorder).toHaveBeenCalledTimes(1);
+    expect(reorder.mock.calls[0]![1]).toEqual(["a", "b"]);
+    expect(reorder.mock.calls[0]![2]).toEqual(["b", "a"]);
+  });
+
+  it("lifts no row on a long press where the PC never shared the order", async () => {
+    const coordinator = await draw(roster([workspace("a"), workspace("b")]), ARRANGED_ONLY_CORE);
+    const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
+    expect((await touchMoving("a", "b")).lifted).toBe(false);
+    expect(reorder).not.toHaveBeenCalled();
+  });
+
+  it("keeps a core PC's rows in place when it arranges panes but never shared the order, on keys as on a drop", async () => {
+    const coordinator = await draw(roster([workspace("a"), workspace("b")]), ARRANGED_ONLY_CORE);
+    const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
+    // arrange is pane work (swap, zoom, resize): no workspace order comes of it, while a drag into the pane
+    // area still starts from the row
+    expect(row("a").getAttribute("draggable")).toBe("true");
+    expect(row("a").getAttribute("aria-keyshortcuts")).toBeNull();
+    await act(async () => row("a").dispatchEvent(keyPress("ArrowDown", true)));
+    await dragTo("a", "b");
+    expect(reorder).not.toHaveBeenCalled();
+  });
+
+  it("waits for the filter to clear before a dropped row moves, an order the PC offers included", async () => {
+    const kept = new Set(["a", "b"]);
+    const filter: SidebarFilter = { query: "a", active: true, matches: 1, machines: new Map([["local", { shown: true, matched: false, workspaces: kept, matchedWorkspaces: kept, revealedWorkspaces: kept, panes: new Set(["a:p", "b:p"]), matchedPanes: new Set(["a:p"]) }]]) };
+    const coordinator = await draw(roster([workspace("a"), workspace("b")]), SHARED_ORDER_CORE, false, { filter });
+    const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
+    // a filtered row keeps its place until the filter clears: no keys to move it, no drag handle of its own,
+    // and a drop from anywhere moves nothing
+    expect(row("a").getAttribute("aria-keyshortcuts")).toBeNull();
+    expect(row("a").getAttribute("draggable")).toBe("false");
+    await act(async () => row("a").dispatchEvent(keyPress("ArrowDown", true)));
+    await dragTo("a", "b");
+    expect(reorder).not.toHaveBeenCalled();
+  });
+
   it("keeps a core PC's rows where the Herdr app put them, still draggable into half of the pane area", async () => {
     const coordinator = await draw(roster([workspace("a"), workspace("b")]), APP_CORE);
     const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
@@ -759,7 +880,7 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
     }
   });
 
-  it("offers Sort workspaces by name in a PC's menu, the head of its workspaces, where Ovis arranges them and the device drives", async () => {
+  it("offers Sort workspaces by name in a PC's menu, the head of its workspaces, where Ovis shares their order and the device drives", async () => {
     const activity = { seqs: () => new Map<string, number>(), status: () => undefined };
     const sorted: string[] = [];
     const pcMenu = async (offer: LayoutOffer, given: { watching?: boolean; sort?: AppActions["sortWorkspacesByName"]; workspaces?: number } = {}): Promise<(string | null)[]> => {
@@ -779,6 +900,9 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
     await pressMenu("sort-workspaces");
     expect(sorted).toEqual(["far"]);
     expect(await pcMenu(OVIS_CORE)).toContain("sort-workspaces");
+    // sorting is the shared order: offered where a core shares it, never from `arrange` alone
+    expect(await pcMenu(SHARED_ORDER_CORE)).toContain("sort-workspaces");
+    expect(await pcMenu(ARRANGED_ONLY_CORE)).not.toContain("sort-workspaces");
     expect(await pcMenu(APP_CORE)).not.toContain("sort-workspaces");
     expect(await pcMenu(TUI, { watching: true })).not.toContain("sort-workspaces");
     expect(await pcMenu(TUI, { sort: null })).not.toContain("sort-workspaces");

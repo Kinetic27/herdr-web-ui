@@ -12,8 +12,12 @@ import { paneDrag } from "../lib/paneDrag.ts";
 
 const TUI = appLayoutOf({ version: "0.9.5", protocol: 22 });
 const APP_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core" });
-const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: true, move: true, arrange: true, worktrees: true } });
-const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: false, arrange: false, worktrees: false } });
+const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: true, split: true, move: true, arrange: true, worktrees: true } });
+// names and tab order are the shared document's, while every pane call stays the Herdr app's
+const SHARED_ORDER_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false } });
+const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: false, split: false, move: false, arrange: false, worktrees: false } });
+// a core that arranges panes but never said `reorder`: its order stays the app's, never read from `arrange`
+const ARRANGED_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: false, split: false, move: false, arrange: true, worktrees: false } });
 
 const workspace = (id: string, tabs: number): WorkspaceInfo =>
   ({ workspace_id: id, label: id, active_tab_id: `${id}:t1`, number: 1, tab_count: tabs, pane_count: tabs, focused: false, agent_status: "idle", worktree: null });
@@ -180,6 +184,81 @@ describe("the tab strip on a PC the Herdr app lays out", () => {
       expect(await menuOf()).toEqual(["move-right", "move-workspace", "new-agent-tab", "rename-tab", "close-tab"]);
       await keyDown("F2");
       expect(renameFields()).toBe(1);
+    });
+  });
+
+  it("reorders a core PC's shared tab order from its menu, with no move to another workspace", async () => {
+    await withFetch(async () => {
+      await draw(SHARED_ORDER_CORE);
+
+      // the order is the shared document's: Move tab right and its keys, but no Move to workspace
+      expect(await menuOf()).toEqual(["move-right", "new-agent-tab", "rename-tab", "close-tab"]);
+      expect(tab().getAttribute("aria-keyshortcuts")).toBe("Shift+F10 Alt+Shift+ArrowLeft Alt+Shift+ArrowRight");
+      await pressMenu("move-right");
+      expect(strip().getAttribute("aria-busy")).toBe("true");
+      expect(requested).toEqual(["/api/tab/move"]);
+    });
+  });
+
+  it("reorders a core PC's shared tab order from the keyboard", async () => {
+    await withFetch(async () => {
+      await draw(SHARED_ORDER_CORE);
+      await keyDown("ArrowRight", { altKey: true, shiftKey: true });
+      expect(strip().getAttribute("aria-busy")).toBe("true");
+      expect(requested).toEqual(["/api/tab/move"]);
+    });
+  });
+
+  it("keeps a shared-order core PC's tab order where a watching device cannot move it", async () => {
+    await withFetch(async () => {
+      const readOnly = createElement(SettingsProvider, null, createElement(AppLayoutContext.Provider, { value: SHARED_ORDER_CORE },
+        createElement(TabStrip, { snapshot, workspace: snapshot.workspaces[0]!, selectedPane: snapshot.panes[0]!, onSelectPane: () => {}, onNewTab: () => {}, onNewTerminal: async () => {}, onMoveToWorkspace: async () => {}, closable: false })));
+      await page.render(readOnly);
+      // the same shared order, narrowed by the read-only view: no move keys, no Close, nothing sent
+      expect(tab().getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
+      expect(await menuOf()).toEqual(["new-agent-tab", "rename-tab"]);
+      await keyDown("ArrowRight", { altKey: true, shiftKey: true });
+      expect(strip().getAttribute("aria-busy")).toBe("false");
+      expect(requested).toEqual([]);
+    });
+  });
+
+  it("reorders a core PC's shared tab order by dragging it across the tab beside it", async () => {
+    await withFetch(async () => {
+      // a laid-out strip: two tabs of 100px, so a drag right lands past the second tab's middle
+      await draw(SHARED_ORDER_CORE);
+      strip().getBoundingClientRect = () => new page.window.DOMRect(0, 0, 200, 20);
+      const items = [...page.container.querySelectorAll<HTMLElement>(".tab-strip-item")];
+      expect(items).toHaveLength(2);
+      items.forEach((item, index) => { item.getBoundingClientRect = () => new page.window.DOMRect(index * 100, 0, 100, 20); });
+
+      await act(async () => {
+        pointer(tab(), "pointerdown", { pointerType: "mouse", button: 0, ctrlKey: false, isPrimary: true, pointerId: 5, clientX: 40, clientY: 5 });
+        pointer(tab(), "pointermove", { pointerId: 5, clientX: 180, clientY: 5 });
+      });
+      expect(page.container.querySelectorAll('[class*="is-dragging"]')).toHaveLength(1);
+      expect(page.container.querySelectorAll('[class*="is-drop-after"]')).toHaveLength(1);
+      await act(async () => { pointer(tab(), "pointerup", { pointerId: 5, clientX: 180, clientY: 5 }); });
+      expect(requested).toEqual(["/api/tab/move"]);
+    });
+  });
+
+  it("keeps a core PC's tab order the app's when it arranges panes but never shared the order", async () => {
+    await withFetch(async () => {
+      await draw(ARRANGED_ONLY_CORE);
+
+      // arrange is pane work (swap, zoom, resize): no tab order comes of it
+      expect(await menuOf()).toEqual(["new-agent-tab", "rename-tab", "close-tab"]);
+      expect(tab().getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
+      await keyDown("ArrowRight", { altKey: true, shiftKey: true });
+      expect(strip().getAttribute("aria-busy")).toBe("false");
+      await act(async () => {
+        pointer(tab(), "pointerdown", { pointerType: "mouse", button: 0, ctrlKey: false, isPrimary: true, pointerId: 6, clientX: 40, clientY: 5 });
+        pointer(tab(), "pointermove", { pointerId: 6, clientX: 120, clientY: 5 });
+      });
+      expect(page.container.querySelectorAll('[class*="is-dragging"]')).toHaveLength(0);
+      await act(async () => { pointer(tab(), "pointerup", { pointerId: 6, clientX: 120, clientY: 5 }); });
+      expect(requested).toEqual([]);
     });
   });
 

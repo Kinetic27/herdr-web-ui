@@ -33,8 +33,8 @@ import { createAnswers } from "./core-wire-answers.ts";
  * On a core no Herdr app arranges (its document was never written: the desktop app's own core),
  * Ovis keeps names and a pane's workspace and tab in terminal labels, and the order of workspaces
  * and tabs, each tab's splits and its zoom in a document of its own, `ovis-layout`
- * (layout-doc.ts; `ping` says which in `layout`). Where the app arranges them, Ovis can rename
- * existing workspaces/tabs through narrow versioned edits of its raw shared document, not pane edits.
+ * (layout-doc.ts; `ping` says which in `layout`). Where the app arranges them, Ovis can rename and
+ * reorder existing workspaces/tabs through narrow versioned raw-document edits, not pane edits.
  * hc has no worktrees: `worktree.*` runs git itself and opens a checkout as a workspace of its own
  * (worktrees.ts). Everything else (focus, plugins) is refused as `unsupported`.
  * The live terminal itself is a stream on the server's hc connection (attach-session.ts), which the

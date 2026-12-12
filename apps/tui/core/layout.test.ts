@@ -26,6 +26,39 @@ function twoWorkspaces(): FakeHcCore {
   return core;
 }
 
+/** A tab, a space or the shared document itself: the fields Ovis edits, and every other field beside them. */
+interface SharedTab { id: string; name: string; root: unknown; [field: string]: unknown }
+interface SharedSpace { id: string; name: string; tabs: SharedTab[]; [field: string]: unknown }
+interface SharedLayout { spaces: SharedSpace[]; [field: string]: unknown }
+
+/**
+ * The same workspaces and tabs as the Herdr app's own shared document orders them: workspace `w` (tabs
+ * `t` holding t1 beside t2, `s` holding t3) then `v` (`u` holding t4), with fields Ovis does not model.
+ */
+function sharedOrder(): SharedLayout {
+  return { spaces: [
+    { id: "w", name: "work", folder: "/work/place", extra: { palette: "fictional-private" }, tabs: [
+      { id: "t", name: "main", nativeOpaque: { keep: true }, root: { type: "row", id: "r1", children: [
+        { type: "block", id: "b1", content: { terminal: "t1" } },
+        { type: "block", id: "b2", content: { terminal: "t2" } },
+      ] } },
+      { id: "s", name: "side", root: { type: "row", id: "r2", children: [{ type: "block", id: "b3", content: { terminal: "t3" } }] } },
+    ] },
+    { id: "v", name: "docs", tabs: [{ id: "u", name: "notes", root: { type: "row", id: "r3", children: [{ type: "block", id: "b4", content: { terminal: "t4" } }] } }] },
+  ], unmodeledRoot: { keep: true } };
+}
+
+/** `twoWorkspaces` on a core the Herdr app arranges: its shared document is the order and the trees. */
+function sharedWorkspaces(): FakeHcCore {
+  const core = new FakeHcCore({ allowAppWrites: true });
+  place(core, { space: "w", spaceName: "work", tab: "t", tabName: "main" }, "one\r\n");
+  place(core, { space: "w", spaceName: "work", tab: "t", tabName: "main" }, "two\r\n");
+  place(core, { space: "w", spaceName: "work", tab: "s", tabName: "side" }, "three\r\n");
+  place(core, { space: "v", spaceName: "docs", tab: "u", tabName: "notes" }, "four\r\n");
+  core.docs.set(LAYOUT_DOC, { value: sharedOrder(), version: 1 });
+  return core;
+}
+
 /** The screen's layout writes on a line of its own to `core`, and what they answered. */
 function screen(core: FakeHcCore, folder?: string, hc: Pick<HcConnection, "call" | "hello"> = new HcConnection(() => core.transport())) {
   const answers: LayoutAnswer[] = [];
@@ -303,6 +336,85 @@ describe("the screen's layout writes", () => {
     place(core, { space: "w", spaceName: "work", tab: "z", tabName: "misc" }, "late\r\n");
     await ours.run("rename_tab", { kind: "tab", id: "z" }, { name: "logs" });
     expect([ours.notices().at(-1), core.docs.get(LAYOUT_DOC)]).toEqual([{ code: "layout_refused", action: "rename_tab", reason: "tab_not_found" }, { value: expected, version: 3 }]);
+  }, TEST_MS);
+
+  it("shared order: a tab or workspace step edits the app's raw arrays, keeping every other field, and never Ovis's document", async () => {
+    const core = sharedWorkspaces();
+    const ours = screen(core);
+    await ours.run("move_tab_previous", { kind: "tab", id: "s" });
+    await ours.run("navigate_move_down", { kind: "workspace", id: "w" });
+    const expected = sharedOrder();
+    expected.spaces[0]!.tabs = [expected.spaces[0]!.tabs[1]!, expected.spaces[0]!.tabs[0]!];
+    expected.spaces = [expected.spaces[1]!, expected.spaces[0]!];
+    expect([core.docs.get(LAYOUT_DOC), core.docs.has(OVIS_LAYOUT_DOC), ours.notices()])
+      .toEqual([{ value: expected, version: 3 }, false, []]);
+    // two narrow writes of the app's document, and the app's trees and unknown fields come back as they were
+    expect(core.herdrAppWrites).toHaveLength(2);
+    const shown = await snapshotOf(core);
+    expect([shown.workspaces.map((workspace) => workspace.workspace_id), shown.tabs.filter((tab) => tab.workspace_id === "w").map((tab) => tab.tab_id)])
+      .toEqual([["v", "w"], ["s", "t"]]);
+    expect(JSON.stringify(shown)).not.toContain("fictional-private");
+    expect(JSON.stringify(shown)).not.toContain("unmodeledRoot");
+  }, TEST_MS);
+
+  it("shared order: one recognized conflict reapplies once, two are reported calmly without applying a write, and an unknown answer is not sent again", async () => {
+    const once = sharedWorkspaces();
+    const ours = screen(once);
+    once.conflictNext(1);
+    await ours.run("move_tab_previous", { kind: "tab", id: "s" });
+    const expected = sharedOrder();
+    expected.spaces[0]!.tabs = [expected.spaces[0]!.tabs[1]!, expected.spaces[0]!.tabs[0]!];
+    expect([once.herdrAppWrites.length, once.docs.get(LAYOUT_DOC), ours.notices()]).toEqual([2, { value: expected, version: 3 }, []]);
+
+    const twice = sharedWorkspaces();
+    const lost = screen(twice);
+    twice.conflictNext(2);
+    await lost.run("move_tab_previous", { kind: "tab", id: "s" });
+    expect([twice.herdrAppWrites.length, twice.docs.get(LAYOUT_DOC), lost.notices()])
+      .toEqual([2, { value: sharedOrder(), version: 3 }, [{ code: "layout_conflict", action: "move_tab_previous", calm: true }]]);
+
+    // the write landed, but its answer never came: it is reported unknown and not written again
+    const cut = sharedWorkspaces();
+    const line = new HcConnection(() => cut.transport());
+    const dropping: Pick<HcConnection, "call" | "hello"> = {
+      hello: () => line.hello() as Promise<HelloInfo>,
+      call: (async (method: string, params: Record<string, unknown>) => {
+        const result = await line.call(method as "doc.get", params as never);
+        if (method === "doc.set") throw new HcError("closed", "the line ended after the order write");
+        return result;
+      }) as HcConnection["call"],
+    };
+    const unknown = screen(cut, undefined, dropping);
+    expect(await unknown.run("move_tab_previous", { kind: "tab", id: "s" })).toEqual({ ended: [], dropInput: "layout_unknown" });
+    expect([cut.herdrAppWrites.length, unknown.notices()]).toEqual([1, [{ code: "layout_unknown", action: "move_tab_previous" }]]);
+  }, TEST_MS);
+
+  it("shared order: a step stops at its own list's end, a tab the app does not hold is refused, and panes stay Ovis's alone", async () => {
+    const core = sharedWorkspaces();
+    const ours = screen(core);
+    // the last tab of `w`, and the last workspace: neither has a step further, and a tab's step never reaches another list
+    await ours.run("move_tab_next", { kind: "tab", id: "s" });
+    await ours.run("navigate_move_down", { kind: "workspace", id: "v" });
+    // a tab only the labels place: the app's document holds no entry of it to move
+    place(core, { space: "w", spaceName: "work", tab: "z", tabName: "misc" }, "late\r\n");
+    await ours.run("move_tab_previous", { kind: "tab", id: "z" });
+    await ours.run("navigate_move_pane", pane("t1"), { name: "logs", to: "v" });
+    expect([ours.notices(), core.herdrAppWrites, core.docs.get(LAYOUT_DOC), core.docs.get(OVIS_LAYOUT_DOC) ?? null])
+      .toEqual([[
+        { code: "layout_unchanged", action: "move_tab_next", reason: "last", calm: true },
+        { code: "layout_unchanged", action: "navigate_move_down", reason: "last", calm: true },
+        // the app arranges this core and holds no entry of that tab: the answer names the app, not a missing document
+        { code: "app_owned", action: "move_tab_previous" },
+        { code: "app_owned", action: "navigate_move_pane" },
+      ], [], { value: sharedOrder(), version: 1 }, null]);
+  }, TEST_MS);
+
+  it("own core: the same step writes Ovis's own order and never the app's document", async () => {
+    const core = twoWorkspaces();
+    const ours = screen(core);
+    await ours.run("move_tab_previous", { kind: "tab", id: "s" });
+    expect([layoutDoc(core)!.workspaces.find((workspace) => workspace.id === "w")!.tabs.map((tab) => tab.id), docSets(core).map((call) => call.params["name"]), ours.notices()])
+      .toEqual([["s", "t"], [OVIS_LAYOUT_DOC], []]);
   }, TEST_MS);
 
   it("one write in flight; an answer that never came is not sent again; a precondition gone is calm", async () => {

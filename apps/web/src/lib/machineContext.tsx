@@ -11,24 +11,30 @@ export const useMachineId = () => useContext(MachineContext);
 /**
  * Which layout calls a PC's herdr answers, so the components offer only those, as VS Code's `when`
  * clauses leave a command out of its menus where it cannot run: renaming workspaces and tabs,
- * splitting a pane, moving a one-pane tab to another workspace, `arrange` for the rest (reordering,
- * swap, zoom, resize, pane names) and the worktree actions. herdr's TUI server answers all of them;
+ * reordering workspaces/tabs, splitting a pane, moving a one-pane tab to another workspace, `arrange`
+ * for swap, zoom, resize and pane names, and the worktree actions. herdr's TUI server answers all of them;
  * herdr-core (packages/protocol/machines.ts HerdrIdentity.runtime) only as its `layout` says. App provides it per PC beside MachineContext (the selected PC, each half of
  * the split view, each PC's sidebar); everything outside App, as for herdr's own TUI server.
  */
-export interface LayoutOffer { rename: boolean; split: boolean; move: boolean; arrange: boolean; worktrees: boolean }
-export const FULL_LAYOUT: LayoutOffer = Object.freeze({ rename: true, split: true, move: true, arrange: true, worktrees: true });
-const NO_LAYOUT: LayoutOffer = Object.freeze({ rename: false, split: false, move: false, arrange: false, worktrees: false });
+export interface LayoutOffer { rename: boolean; reorder: boolean; split: boolean; move: boolean; arrange: boolean; worktrees: boolean }
+export const FULL_LAYOUT: LayoutOffer = Object.freeze({ rename: true, reorder: true, split: true, move: true, arrange: true, worktrees: true });
+const NO_LAYOUT: LayoutOffer = Object.freeze({ rename: false, reorder: false, split: false, move: false, arrange: false, worktrees: false });
 const coreOffers = new Map<string, LayoutOffer>();
 export const AppLayoutContext = createContext<LayoutOffer>(FULL_LAYOUT);
 export const useAppLayout = () => useContext(AppLayoutContext);
 export const appLayoutOf = (herdr: HerdrIdentity | undefined): LayoutOffer => {
   if (herdr === undefined) return NO_LAYOUT;
   if (herdr.runtime !== "herdr-core") return FULL_LAYOUT;
-  const { rename = false, split = false, move = false, arrange = false, worktrees = false } = herdr.layout ?? {};
-  const key = `${rename}:${split}:${move}:${arrange}:${worktrees}`;
+  const layout = herdr.layout;
+  const rename = layout?.rename === true;
+  const reorder = layout?.reorder === true;
+  const split = layout?.split === true;
+  const move = layout?.move === true;
+  const arrange = layout?.arrange === true;
+  const worktrees = layout?.worktrees === true;
+  const key = `${rename}:${reorder}:${split}:${move}:${arrange}:${worktrees}`;
   let offer = coreOffers.get(key);
-  if (!offer) coreOffers.set(key, offer = Object.freeze({ rename, split, move, arrange, worktrees }));
+  if (!offer) coreOffers.set(key, offer = Object.freeze({ rename, reorder, split, move, arrange, worktrees }));
   return offer;
 };
 export const ReorderContext = createContext(new ReorderCoordinator());

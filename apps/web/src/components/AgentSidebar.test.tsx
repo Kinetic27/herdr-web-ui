@@ -153,9 +153,9 @@ describe("AgentSidebar phone sheet live row", () => {
   });
 
   describe("the agent's tab items (#4250)", () => {
-    const tabView = (asked: string[], { watching = false, renames = true, offered = true } = {}) => <SettingsProvider>
+    const tabView = (asked: string[], { watching = false, renames = true, offered = true, reorder = true, arrange = true } = {}) => <SettingsProvider>
       <AgentSidebar machines={roster()} selectedMachineId="local" selectedPaneId={null} watching={watching} stateWord={(machine) => machine.state} onSelect={() => {}}
-        appLayout={() => ({ rename: renames, split: true, move: true, arrange: true, worktrees: true })}
+        appLayout={() => ({ rename: renames, reorder, split: true, move: true, arrange, worktrees: true })}
         tabActions={{
           openNewTab: (target) => { asked.push(`openNewTab ${target?.machineId} ${target?.workspaceId}`); },
           renameTabOf: offered ? ({ machineId, paneId: pane }) => { asked.push(`renameTabOf ${machineId} ${pane}`); } : null,
@@ -172,6 +172,16 @@ describe("AgentSidebar phone sheet live row", () => {
       expect(ids()).toEqual(["pin", "move-workspace", "new-agent-tab", "rename-tab", "close-tab"]);
       await act(async () => { menuItem("close-tab").click(); });
       expect(asked).toEqual([`closeTabOf local ${paneId}`]);
+    });
+
+    it("keeps an agent's tab items as they are where the PC shares tab order but no pane arrangement", async () => {
+      const asked: string[] = [];
+      // reorder is the tab strip's own order: the agent's row menu neither gains move-left/right nor loses its tab items
+      await page.render(tabView(asked, { reorder: true, arrange: false }));
+      await openRowMenu();
+      expect(ids()).toEqual(["pin", "move-workspace", "new-agent-tab", "rename-tab", "close-tab"]);
+      await act(async () => { menuItem("rename-tab").click(); });
+      expect(asked).toEqual([`renameTabOf local ${paneId}`]);
     });
 
     it("leaves Rename tab out where the PC's layout does not rename, and Close tab out of a tab holding a locked agent", async () => {

@@ -95,9 +95,9 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
   const paneLocked = usePaneLocked(machineId);
   const pressPane = useContext(PanePressContext);
   const { closeTab, renameTab, moveTab } = useMachineApi();
-  // the Herdr app's window owns this PC's tabs (lib/machineContext.tsx): no rename, no move, no other workspace
-  // what the PC's herdr answers for its tabs (lib/machineContext.tsx): herdr-core never reorders them
-  const { rename: renameOffered, move: moveOffered, arrange } = useAppLayout();
+  // `reorder` is the tab order alone, shared where the Herdr app arranges them (lib/machineContext.tsx).
+  // Shared names and order offer no pane move to another workspace (`move`).
+  const { rename: renameOffered, move: moveOffered, reorder: reorderOffered } = useAppLayout();
   const touchMenu = useMediaQuery("(pointer: coarse), (max-width: 768px)");
   const hoverMenu = useMediaQuery("(hover: hover) and (pointer: fine) and (min-width: 769px)");
   const menuButton = touchMenu || hoverMenu;
@@ -215,8 +215,8 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
       if (tab) moveToWorkspace(tab, targetWorkspaceId);
     },
   };
-  // a watching device moves no tab (the server refuses it read_only): the order is fixed for it as for the Herdr app's
-  const reorderable = arrange && closable;
+  // A watching device moves no tab (the server refuses it read_only), as on a PC offering no reorder.
+  const reorderable = reorderOffered && closable;
   const externalDragActive = useRef(false);
   const reorder = useTabReorder({ owner: `${machineId}:${workspace.workspace_id}`, tabs, strip, moveTab, fixed: !reorderable,
     failed: (reason) => setError(t("Move failed: {reason}", { reason: said(reason) })),

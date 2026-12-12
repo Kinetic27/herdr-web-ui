@@ -133,7 +133,7 @@ function interval() {
 describe("ReorderCoordinator", () => {
   test.each([false, true])("applies a queued drag after a restart even with an older proof and another drag (%s)", async (thirdDrag) => {
     const checks = verifier(), moves = mover();
-    const coordinator = new ReorderCoordinator({ verify: checks.verify });
+    const coordinator = new ReorderCoordinator({ verify: checks.verify, read: async () => entry("remote", serverOrder, "E2", movedSeq).snapshot! });
     const reversed = ["c", "b", "a"];
     coordinator.roster([entry("remote", O, "E1", 0)], event);
     const first = coordinator.reorder("remote", O, reversed, moves.move);
@@ -167,6 +167,7 @@ describe("ReorderCoordinator", () => {
     let serverOrder = B;
     const coordinator = new ReorderCoordinator({
       verify: async () => ({ boot_id: "E2", machines: [] }),
+      read: async () => entry("remote", serverOrder, "E2", movedSeq).snapshot!,
     });
     const reversed = ["c", "b", "a"];
     const oldOrder = ["a", "c", "b"];
@@ -191,7 +192,7 @@ describe("ReorderCoordinator", () => {
 
   test("uses a newer proven snapshot when another drag follows a failed batch", async () => {
     const checks = verifier(), moves = mover();
-    const coordinator = new ReorderCoordinator({ verify: checks.verify });
+    const coordinator = new ReorderCoordinator({ verify: checks.verify, read: async () => entry("remote", serverOrder, "E2", 1).snapshot! });
     const reversed = ["c", "b", "a"];
     coordinator.roster([entry("remote", O, "E1", 0)], event);
     const first = coordinator.reorder("remote", O, reversed, moves.move).catch((error: unknown) => error);
@@ -214,7 +215,7 @@ describe("ReorderCoordinator", () => {
 
   test.each([false, true])("recovers a queued drag from a qualified same-boot snapshot (from roster: %s)", async (fromRoster) => {
     const checks = verifier(), moves = mover();
-    const coordinator = new ReorderCoordinator({ verify: checks.verify });
+    const coordinator = new ReorderCoordinator({ verify: checks.verify, read: async () => entry("remote", serverOrder, "E1", 1).snapshot! });
     const reversed = ["c", "b", "a"];
     coordinator.roster([entry("remote", O, "E1", 0)], event);
     const first = coordinator.reorder("remote", O, reversed, moves.move);
@@ -247,7 +248,7 @@ describe("ReorderCoordinator", () => {
 
   test("uses the recovered workspace set for drags queued before a close", async () => {
     const checks = verifier(), moves = mover();
-    const coordinator = new ReorderCoordinator({ verify: checks.verify });
+    const coordinator = new ReorderCoordinator({ verify: checks.verify, read: async () => entry("remote", serverOrder, "E2", 0).snapshot! });
     const initial = [..."abcde"], desired = [..."cdabe"];
     coordinator.roster([entry("remote", initial, "E1", 0)], event);
     const first = coordinator.reorder("remote", initial, desired, moves.move);
@@ -376,7 +377,7 @@ describe("ReorderCoordinator", () => {
   });
 
   test("an older generation's failure rolls nothing back; the newest one's failure does", async () => {
-    const coordinator = new ReorderCoordinator();
+    const coordinator = new ReorderCoordinator({ read: async () => entry("local", O, "E", 0).snapshot! });
     coordinator.roster([entry("local", O, "E", 0)], event);
     const moves = mover();
     const first = coordinator.reorder("local", O, A, moves.move);
@@ -392,7 +393,8 @@ describe("ReorderCoordinator", () => {
   });
 
   test("a partial failure keeps its acknowledged floor and the next batch starts from a qualified roster", async () => {
-    const coordinator = new ReorderCoordinator();
+    const activeRead = Promise.withResolvers<NonNullable<OrderRosterEntry["snapshot"]>>();
+    const coordinator = new ReorderCoordinator({ read: () => activeRead.promise });
     coordinator.roster([entry("local", ["w", "x", "y", "z"], "E", 0)], event);
     const moves = mover();
     const target = ["z", "y", "x", "w"];
@@ -406,6 +408,7 @@ describe("ReorderCoordinator", () => {
     coordinator.roster([entry("local", ["w", "x", "y", "z"], "E", 0)], event);
     expect(moves.waiting()).toBe(0);
     coordinator.roster([entry("local", ["z", "w", "x", "y"], "E", 1)], event);
+    activeRead.resolve(entry("local", ["z", "w", "x", "y"], "E", 1).snapshot!);
     const step = await moves.next();
     expect(step.step).toBeDefined();
     step.resolve({ ok: true, order_epoch: "E", moved_seq: 2 });
@@ -471,7 +474,7 @@ describe("ReorderCoordinator", () => {
   });
 
   test("a PC that leaves the roster settles a batch waiting for its roster, and keeps its floor", async () => {
-    const coordinator = new ReorderCoordinator();
+    const coordinator = new ReorderCoordinator({ read: () => new Promise<NonNullable<OrderRosterEntry["snapshot"]>>(() => {}) });
     const start = ["w", "x", "y", "z"];
     const target = ["z", "y", "x", "w"];
     coordinator.roster([{ id: "local", snapshot: null }, entry("remote", start, "E", 0)], event);

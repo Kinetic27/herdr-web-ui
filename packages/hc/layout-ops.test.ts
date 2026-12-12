@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { HcConnection, HcError } from "./connection.ts";
 import { FakeHcCore, type FakeCoreOptions } from "./core.fake.ts";
 import { LayoutStore, readCore } from "./layout-ops.ts";
-import { LAYOUT_DOC } from "./snapshot.ts";
+import { LAYOUT_DOC, OTHER_WORKSPACE_ID } from "./snapshot.ts";
 
 const connections: HcConnection[] = [];
 afterEach(() => { for (const hc of connections.splice(0)) hc.close(); });
@@ -52,6 +52,214 @@ function heldWrite(f: ReturnType<typeof fixture>) {
   };
   return { store: f.storeOn(line), edit, versions };
 }
+
+function orderFixture() {
+  const f = fixture();
+  const tab = (space: string, id: string) => {
+    const terminal = f.core.spawn({ argv: ["/bin/sh"], cwd: "/fictional", labels: { "herdr.space": space, "herdr.tab": id } });
+    return { id, name: id, extra: [`opaque-${id}`], root: { type: "row", id: `${id}-root`, children: [{ type: "block", id: `${id}-pane`, content: { terminal: terminal.address } }] } };
+  };
+  f.document.spaces[0]!.tabs.push(tab("S", "U"), tab("S", "V"), { id: "tail-empty", name: "Retained tail", root: { type: "row", id: "tail-root", children: [] } });
+  f.document.spaces.push({ id: "Q", name: "Other workspace", tabs: [tab("Q", "W")] });
+  f.document.spaces.push({ id: "R", name: "Last workspace", tabs: [tab("R", "Z")] });
+  f.core.docs.set(LAYOUT_DOC, { value: structuredClone(f.document), version: 3 });
+  return { ...f, tab };
+}
+
+describe("shared native layout order", () => {
+  it("moves a native tab to the original insertion boundary without reconstructing filtered entries", async () => {
+    const f = orderFixture();
+    expect(await f.store.moveTab("T", 3)).toEqual({ changed: true, reason: null, workspace: "S" });
+    const expected = structuredClone(f.document);
+    const tabs = expected.spaces[0]!.tabs;
+    expected.spaces[0]!.tabs = [tabs[1]!, tabs[2]!, tabs[3]!, tabs[4]!, tabs[0]!];
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 4 });
+    expect((await f.snapshot()).shown.tabs.filter((tab) => tab.workspace_id === "S").map((tab) => tab.tab_id)).toEqual(["U", "V", "T"]);
+    expect(f.core.calls().filter((call) => call.method === "doc.set").map((call) => call.params["name"])).toEqual([LAYOUT_DOC]);
+  });
+
+  it.each([
+    ["T", 2, [1, 2, 0, 3, 4], ["U", "T", "V"]],
+    ["V", 1, [0, 1, 3, 2, 4], ["T", "V", "U"]],
+  ] as const)("moves %s through original boundary %i, not a post-removal slot", async (id, boundary, indices, shown) => {
+    const f = orderFixture();
+    expect((await f.store.moveTab(id, boundary)).changed).toBe(true);
+    const expected = structuredClone(f.document);
+    const tabs = expected.spaces[0]!.tabs;
+    expected.spaces[0]!.tabs = indices.map((index) => tabs[index]!);
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 4 });
+    expect((await f.snapshot()).shown.tabs.filter((tab) => tab.workspace_id === "S").map((tab) => tab.tab_id)).toEqual([...shown]);
+  });
+
+  it("moves a native workspace without dropping empty spaces or touching tab membership", async () => {
+    const f = orderFixture();
+    expect(await f.store.moveWorkspace("Q", 0)).toEqual({ changed: true, reason: null });
+    const expected = structuredClone(f.document);
+    const spaces = expected.spaces;
+    expected.spaces = [spaces[2]!, spaces[0]!, spaces[1]!, spaces[3]!];
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 4 });
+    expect((await f.snapshot()).shown.workspaces.map((space) => space.workspace_id)).toEqual(["Q", "S", "R"]);
+    expect(f.core.calls().filter((call) => ["terminal.label", "terminal.run", "terminal.kill", "terminal.rm"].includes(call.method))).toEqual([]);
+  });
+
+  it.each([
+    ["tab", "T", 0], ["tab", "T", 1], ["tab", "V", 2], ["tab", "V", 3],
+    ["workspace", "S", 0], ["workspace", "S", 1], ["workspace", "R", 2], ["workspace", "R", 3],
+  ] as const)("keeps a visible no-op %s %s at boundary %i byte-shape equivalent with zero writes", async (kind, id, boundary) => {
+    const f = orderFixture();
+    const result = kind === "tab" ? await f.store.moveTab(id, boundary) : await f.store.moveWorkspace(id, boundary);
+    expect(result.changed).toBe(false);
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: f.document, version: 3 });
+    expect(f.core.herdrAppWrites).toEqual([]);
+  });
+
+  it.each([-1, 0.5, 4, NaN, Infinity, "2", null])("refuses an invalid original boundary %s before writing", async (boundary) => {
+    const f = orderFixture();
+    await expect(f.store.moveTab("T", boundary)).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(f.store.moveWorkspace("S", boundary)).rejects.toMatchObject({ code: "invalid_params" });
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: f.document, version: 3 });
+    expect(f.core.herdrAppWrites).toEqual([]);
+  });
+
+  it("moves an adopted native ID while retaining an opaque root the projection cannot draw", async () => {
+    const f = orderFixture();
+    const raw = { ...f.document, spaces: f.document.spaces.map((space) => space.id !== "S" ? space : { ...space, tabs: space.tabs.map((tab) => tab.id !== "T" ? tab : { ...tab, root: { futureNode: { mod: "fictional-opaque-view", values: [1, 2] } } }) }) };
+    f.core.docs.set(LAYOUT_DOC, { value: structuredClone(raw), version: 3 });
+    expect((await f.snapshot()).shown.tabs.filter((tab) => tab.workspace_id === "S").map((tab) => tab.tab_id)).toEqual(["T", "U", "V"]);
+    await f.store.moveTab("T", 3);
+    const expected = structuredClone(raw);
+    const tabs = expected.spaces[0]!.tabs;
+    expected.spaces[0]!.tabs = [tabs[1]!, tabs[2]!, tabs[3]!, tabs[4]!, tabs[0]!];
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 4 });
+  });
+
+  it("does not turn label-only tabs or Other terminals into native array entries", async () => {
+    const f = orderFixture();
+    f.core.spawn({ argv: ["/bin/sh"], cwd: "/fictional", labels: { "herdr.space": "S", "herdr.tab": "label-only" } });
+    await expect(f.store.moveTab("label-only", 0)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(f.store.moveWorkspace(OTHER_WORKSPACE_ID, 0)).rejects.toMatchObject({ code: "unsupported" });
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: f.document, version: 3 });
+    expect(f.core.herdrAppWrites).toEqual([]);
+  });
+
+  it("keeps the captured tab anchor across a concurrent insertion and unrelated native rename", async () => {
+    const f = orderFixture();
+    const peer = structuredClone(f.document);
+    peer.spaces[0]!.tabs.splice(1, 0, f.tab("S", "N"));
+    peer.spaces[0]!.name = "Peer workspace";
+    const gate = heldWrite(f);
+    const work = gate.store.moveTab("T", 2);
+    await gate.edit(() => peer);
+    expect((await work).changed).toBe(true);
+    const expected = structuredClone(peer);
+    const tabs = expected.spaces[0]!.tabs;
+    expected.spaces[0]!.tabs = [tabs[1]!, tabs[2]!, tabs[3]!, tabs[0]!, tabs[4]!, tabs[5]!];
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 5 });
+    expect(gate.versions).toEqual([3, 4]);
+    expect((await f.snapshot()).shown.tabs.filter((tab) => tab.workspace_id === "S").map((tab) => tab.tab_id)).toEqual(["N", "U", "T", "V"]);
+  });
+
+  it("keeps the captured workspace anchor rather than replaying its stale numeric boundary", async () => {
+    const f = orderFixture();
+    const peer = structuredClone(f.document);
+    peer.spaces.splice(1, 0, { id: "N", name: "New workspace", tabs: [f.tab("N", "X")] });
+    const gate = heldWrite(f);
+    const work = gate.store.moveWorkspace("S", 2);
+    await gate.edit(() => peer);
+    await work;
+    const expected = structuredClone(peer);
+    const spaces = expected.spaces;
+    expected.spaces = [spaces[1]!, spaces[2]!, spaces[3]!, spaces[0]!, spaces[4]!];
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 5 });
+    expect(gate.versions).toEqual([3, 4]);
+    expect((await f.snapshot()).shown.workspaces.map((space) => space.workspace_id)).toEqual(["N", "Q", "S", "R"]);
+  });
+
+  it.each(["tab", "workspace"] as const)("keeps a frozen end intent after a native %s append", async (kind) => {
+    const f = orderFixture();
+    const peer = structuredClone(f.document);
+    if (kind === "tab") peer.spaces[0]!.tabs.push(f.tab("S", "N"));
+    else peer.spaces.push({ id: "N", name: "New workspace", tabs: [f.tab("N", "X")] });
+    const gate = heldWrite(f);
+    const work = kind === "tab" ? gate.store.moveTab("T", 3) : gate.store.moveWorkspace("S", 3);
+    await gate.edit(() => peer);
+    await work;
+    const expected = structuredClone(peer);
+    if (kind === "tab") {
+      const tabs = expected.spaces[0]!.tabs;
+      expected.spaces[0]!.tabs = [tabs[1]!, tabs[2]!, tabs[3]!, tabs[4]!, tabs[5]!, tabs[0]!];
+    } else {
+      const spaces = expected.spaces;
+      expected.spaces = [spaces[1]!, spaces[2]!, spaces[3]!, spaces[4]!, spaces[0]!];
+    }
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 5 });
+    expect(gate.versions).toEqual([3, 4]);
+  });
+
+  it("preserves another writer's independent sibling order on the same side of the source", async () => {
+    const f = orderFixture();
+    const peer = structuredClone(f.document);
+    const original = peer.spaces[0]!.tabs;
+    peer.spaces[0]!.tabs = [original[0]!, original[1]!, original[3]!, original[2]!, original[4]!];
+    const gate = heldWrite(f);
+    const work = gate.store.moveTab("T", 3);
+    await gate.edit(() => peer);
+    await work;
+    const expected = structuredClone(peer);
+    const tabs = expected.spaces[0]!.tabs;
+    expected.spaces[0]!.tabs = [tabs[1]!, tabs[2]!, tabs[3]!, tabs[4]!, tabs[0]!];
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 5 });
+    expect(gate.versions).toEqual([3, 4]);
+  });
+
+  it.each(["source deleted", "source reparented", "source moved", "anchor deleted", "anchor reparented", "parent deleted", "duplicate ID", "document removed"])("refuses a conflicting %s without overwriting the native result", async (change) => {
+    const f = orderFixture();
+    const peer = structuredClone(f.document);
+    const tabs = peer.spaces[0]!.tabs;
+    if (change.startsWith("source")) {
+      const source = tabs.shift()!;
+      if (change === "source reparented") peer.spaces[2]!.tabs.push(source);
+      if (change === "source moved") tabs.splice(2, 0, source);
+    } else if (change.startsWith("anchor")) {
+      const anchor = tabs.splice(3, 1)[0]!;
+      if (change === "anchor reparented") peer.spaces[2]!.tabs.push(anchor);
+    } else if (change === "parent deleted") peer.spaces.shift();
+    else if (change === "duplicate ID") peer.spaces[2]!.id = "S";
+    const value = change === "document removed" ? null : peer;
+    const gate = heldWrite(f);
+    const work = gate.store.moveTab("T", 2);
+    await gate.edit(() => value);
+    await expect(work).rejects.toMatchObject(change === "duplicate ID" || change === "document removed" ? { code: "unsupported" } : { kind: "conflict" });
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value, version: 4 });
+    expect(gate.versions).toEqual([3]);
+  });
+
+  it("stops a shared order operation after two CAS conflicts", async () => {
+    const f = orderFixture();
+    f.core.conflictNext(2);
+    await expect(f.store.moveWorkspace("S", 3)).rejects.toMatchObject({ kind: "conflict" });
+    expect(f.core.herdrAppWrites).toHaveLength(2);
+    expect(f.core.docs.get(LAYOUT_DOC)?.value).toEqual(f.document);
+  });
+
+  it("never resends an accepted order write whose response was lost", async () => {
+    const f = orderFixture();
+    const line: Pick<HcConnection, "call" | "hello"> = {
+      hello: () => f.hc.hello(),
+      call: (async (method, params) => {
+        const result = await f.hc.call(method, params);
+        if (method === "doc.set") throw new HcError("timeout", "the accepted order answer was lost");
+        return result;
+      }) as HcConnection["call"],
+    };
+    await expect(f.storeOn(line).moveTab("T", 3)).rejects.toMatchObject({ kind: "timeout" });
+    const expected = structuredClone(f.document);
+    const tabs = expected.spaces[0]!.tabs;
+    expected.spaces[0]!.tabs = [tabs[1]!, tabs[2]!, tabs[3]!, tabs[4]!, tabs[0]!];
+    expect(f.core.docs.get(LAYOUT_DOC)).toEqual({ value: expected, version: 4 });
+    expect(f.core.herdrAppWrites).toHaveLength(1);
+  });
+});
 
 describe("shared native layout names", () => {
   it("renames the app's tab without rebuilding its opaque or filtered document", async () => {

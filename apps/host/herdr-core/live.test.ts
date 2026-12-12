@@ -264,7 +264,7 @@ describe.skipIf(!bin)("hc client against a real hc", () => {
     const socket = join(dir, "herdr.sock");
     const adapter = startCoreWire(hc, socket);
     try {
-      expect((await ping(socket)).layout).toEqual({ rename: true, split: true, move: true, arrange: true, worktrees: true });
+      expect((await ping(socket)).layout).toEqual({ rename: true, reorder: true, split: true, move: true, arrange: true, worktrees: true });
       const api = await workspaceCreate({ cwd: dir, label: "api" }, socket);
       const web = await workspaceCreate({ cwd: dir, label: "web" }, socket);
 
@@ -387,8 +387,8 @@ describe.skipIf(!bin)("hc client against a real hc", () => {
 
 /**
  * Names on a core the Herdr app arranges: Ovis reads the app's own `herdr-app` document and renames a
- * workspace or a tab by one narrow, versioned write of that exact value, on a real hc. Splits, moves,
- * arrangement and ordering stay off there, and nothing is written in `ovis.*` labels. Two connections
+ * workspace or a tab by one narrow, versioned write of that exact value, on a real hc. Splits,
+ * cross-workspace moves and pane arrangement stay off; workspace/tab order uses narrow array edits, never `ovis.*` labels. Two connections
  * stand in for the two clients (Ovis's adapter, and a native writer reading and writing the same doc),
  * and the whole core is the test's own: its socket, session, home, XDG folders, cache and tmp.
  */
@@ -474,13 +474,12 @@ describe.skipIf(!bin)("shared native layout names on a real hc", () => {
     expect({ stopped, killed, unproven, socketsLeft }).toEqual({ stopped: bin && env ? [0] : [], killed: [], unproven: [], socketsLeft: [] });
   }, TEST_LONG_MS);
 
-  it("offers rename on the app's editable document and no split, move, arrange or worktrees", async () => {
-    expect((await ping(socket, WAIT_MS)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
-    // the four operations the offer keeps off are refused by their own calls, not only by the offer
+  it("offers shared names and order but no split, cross-workspace move, arrange or worktrees", async () => {
+    expect((await ping(socket, WAIT_MS)).layout).toEqual({ rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false });
+    // the unsupported operation families are refused by their own calls, not only by the offer
     await expect(paneRename(address(0), "shared pane", socket)).rejects.toMatchObject({ code: "unsupported" });
     await expect(herdrRpc("pane.split", { target_pane_id: address(0), direction: "right" }, socket)).rejects.toMatchObject({ code: "unsupported" });
-    await expect(herdrRpc("tab.move", { tab_id: TAB, insert_index: 1 }, socket)).rejects.toMatchObject({ code: "unsupported" });
-    await expect(herdrRpc("workspace.move", { workspace_id: SPACE, insert_index: 1 }, socket)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(paneMoveToNewTab(address(0), OTHER_SPACE, null, socket)).rejects.toMatchObject({ code: "unsupported" });
     // and none of those refusals wrote the document
     expect((await read()).version).toBe(seeded);
   }, TEST_LONG_MS);
@@ -581,6 +580,53 @@ describe.skipIf(!bin)("shared native layout names on a real hc", () => {
     await expect(renameAppLayout(hc, unchanged, { workspace: "synthetic-missing", name: "Gone" })).rejects.toMatchObject({ code: "workspace_not_found" });
   }, TEST_LONG_MS);
 
+  it("shares native tab and workspace order with the other writer, preserving filtered entries and no-op versions", async () => {
+    const before = await read();
+    const value = structuredClone(before.value) as AppDocument;
+    const firstSpace = value.spaces[0]!;
+    for (const id of ["synthetic-next-tab", "synthetic-last-tab"]) {
+      const terminal = await hc.call("terminal.run", { argv: ["/bin/cat"], cwd: dir, labels: { "herdr.space": SPACE, "herdr.tab": id } });
+      firstSpace.tabs.push({ id, name: id, mods: { opaque: [1, 2] }, root: { type: "block", id: `${id}-root`, content: { terminal: terminal.address } } });
+    }
+    value.spaces.splice(1, 0, { id: "synthetic-empty-space", name: "Retained empty space", folder: "/synthetic/empty", tabs: [] });
+    await writeNative(value, before.version);
+    try {
+      const count = (await hc.call("terminal.list", {})).terminals.length;
+      const seededOrder = await read();
+      await herdrRpc("tab.move", { tab_id: TAB, insert_index: 2 }, socket);
+      const expected = structuredClone(value);
+      const tabs = expected.spaces[0]!.tabs;
+      expected.spaces[0]!.tabs = [tabs[1]!, tabs[2]!, tabs[0]!, tabs[3]!];
+      expect(await read(native)).toEqual({ value: expected, version: seededOrder.version + 1 });
+      expect((await sessionSnapshot(socket)).tabs.filter((tab) => tab.workspace_id === SPACE).map((tab) => tab.tab_id)).toEqual(["synthetic-next-tab", TAB, "synthetic-last-tab"]);
+
+      await herdrRpc("workspace.move", { workspace_id: SPACE, insert_index: 2 }, socket);
+      const spaces = expected.spaces;
+      expected.spaces = [spaces[1]!, spaces[2]!, spaces[0]!];
+      expect(await read(native)).toEqual({ value: expected, version: seededOrder.version + 2 });
+      expect((await sessionSnapshot(socket)).workspaces.map((space) => space.workspace_id)).toEqual([OTHER_SPACE, SPACE]);
+
+      await herdrRpc("tab.move", { tab_id: TAB, insert_index: 2 }, socket);
+      await herdrRpc("workspace.move", { workspace_id: SPACE, insert_index: 2 }, socket);
+      expect(await read()).toEqual({ value: expected, version: seededOrder.version + 2 });
+      await expect(herdrRpc("tab.move", { tab_id: TAB, insert_index: 4 }, socket)).rejects.toMatchObject({ code: "invalid_params" });
+      expect(await read()).toEqual({ value: expected, version: seededOrder.version + 2 });
+
+      // The independent writer puts both back; the adapter's next actual snapshot follows it.
+      await writeNative(value, seededOrder.version + 2);
+      expect((await sessionSnapshot(socket)).workspaces.map((space) => space.workspace_id)).toEqual([SPACE, OTHER_SPACE]);
+      expect((await sessionSnapshot(socket)).tabs.filter((tab) => tab.workspace_id === SPACE).map((tab) => tab.tab_id)).toEqual([TAB, "synthetic-next-tab", "synthetic-last-tab"]);
+      expect(await read()).toEqual({ value, version: seededOrder.version + 3 });
+      expect((await hc.call("terminal.list", {})).terminals.length).toBe(count);
+      for (const terminal of (await hc.call("terminal.list", {})).terminals) {
+        const record = await hc.call("terminal.get", { terminal: terminal.address });
+        expect(Object.keys(record.labels ?? {}).filter((key) => key.startsWith("ovis."))).toEqual([]);
+      }
+    } finally {
+      await writeNative(before.value, (await read()).version);
+    }
+  }, TEST_LONG_MS);
+
   it("refuses to rewrite a raw integer JS cannot hold, keeping the app's exact digits", async () => {
     // The app wrote a number past 2^53-1: the framed client reads it rounded, so a write of what it
     // read would hand the app a different number. Ovis refuses rather than rewrite the document lossily.
@@ -597,8 +643,10 @@ describe.skipIf(!bin)("shared native layout names on a real hc", () => {
       expect(await asWritten()).toBe(true);
       // the offer keeps rename off for a document it cannot write without losing that number
       expect((await ping(socket, WAIT_MS)).layout?.rename).toBe(false);
+      expect((await ping(socket, WAIT_MS)).layout?.reorder).toBe(false);
       await expect(workspaceRename(SPACE, "Would lose the number", socket)).rejects.toMatchObject({ code: "unsupported" });
       await expect(tabRename(TAB, "Would lose the number", socket)).rejects.toMatchObject({ code: "unsupported" });
+      await expect(herdrRpc("workspace.move", { workspace_id: SPACE, insert_index: 2 }, socket)).rejects.toMatchObject({ code: "unsupported" });
       // and neither refusal wrote it: the exact digits and the version are as the app left them
       const after = JSON.parse(await plain.call("doc.get", `{"name":${JSON.stringify(LAYOUT_DOC)}}`)) as { result: { version: number } };
       expect(after.result.version).toBe(seededVersion);
@@ -755,26 +803,46 @@ describe.skipIf(!bin)("another machine of a real hc's core", () => {
     expect(text).toContain("lab-42");
   }, TEST_MS);
 
-  it("renames only the permanent target's native document when both cores use the same layout ids", async () => {
+  it("renames and reorders only the permanent target's native document when both cores use the same layout ids", async () => {
     const here = new HcConnection(() => spawnHcConnect(bin!, envs[0]!));
     const lab = new HcConnection(() => spawnHcConnect(bin!, envs[1]!));
     const originals = await Promise.all([here.call("doc.get", { name: LAYOUT_DOC }), lab.call("doc.get", { name: LAYOUT_DOC })]);
     try {
       const local = await here.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "here", "home") });
       const remote = await lab.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "lab", "home") });
-      const localValue = { spaces: [{ id: "scoped-space", name: "Local unchanged", tabs: [{ id: "scoped-tab", name: "Local tab", root: { type: "block", id: "local-block", content: { terminal: local.address } } }] }], scope: "here" };
-      const remoteValue = { spaces: [{ id: "scoped-space", name: "Remote original", tabs: [{ id: "scoped-tab", name: "Remote tab", root: { type: "block", id: "remote-block", content: { terminal: remote.address } } }] }], scope: "lab" };
+      const [localSibling, localOther, remoteSibling, remoteOther] = await Promise.all([
+        here.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "here", "home") }),
+        here.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "here", "home") }),
+        lab.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "lab", "home") }),
+        lab.call("terminal.run", { argv: ["/bin/cat"], cwd: join(dir, "lab", "home") }),
+      ]);
+      const scopedDocument = (scope: string, first: string, sibling: string, other: string) => ({ spaces: [
+        { id: "scoped-space", name: `${scope} original`, tabs: [
+          { id: "scoped-tab", name: `${scope} tab`, root: { type: "block", id: "scoped-block", content: { terminal: first } } },
+          { id: "scoped-sibling-tab", name: "Sibling", root: { type: "block", id: "scoped-sibling-block", content: { terminal: sibling } } },
+        ] },
+        { id: "scoped-other-space", name: "Other", tabs: [{ id: "scoped-other-tab", name: "Other tab", root: { type: "block", id: "scoped-other-block", content: { terminal: other } } }] },
+      ], scope, opaque: { retained: true } });
+      const localValue = scopedDocument("here", local.address, localSibling.address, localOther.address);
+      const remoteValue = scopedDocument("lab", remote.address, remoteSibling.address, remoteOther.address);
       await here.call("doc.set", { name: LAYOUT_DOC, value: localValue, version: originals[0]!.version });
       await lab.call("doc.set", { name: LAYOUT_DOC, value: remoteValue, version: originals[1]!.version });
       const localBefore = await here.call("doc.get", { name: LAYOUT_DOC });
       await workspaceRename("scoped-space", "Remote renamed", socket);
       await tabRename("scoped-tab", "Remote renamed tab", socket);
+      await herdrRpc("tab.move", { tab_id: "scoped-tab", insert_index: 2 }, socket);
+      await herdrRpc("workspace.move", { workspace_id: "scoped-space", insert_index: 2 }, socket);
       const expected = structuredClone(remoteValue);
       expected.spaces[0]!.name = "Remote renamed";
       expected.spaces[0]!.tabs[0]!.name = "Remote renamed tab";
-      expect(await lab.call("doc.get", { name: LAYOUT_DOC })).toEqual({ value: expected, version: originals[1]!.version + 3 });
+      const tabs = expected.spaces[0]!.tabs;
+      expected.spaces[0]!.tabs = [tabs[1]!, tabs[0]!];
+      const spaces = expected.spaces;
+      expected.spaces = [spaces[1]!, spaces[0]!];
+      expect(await lab.call("doc.get", { name: LAYOUT_DOC })).toEqual({ value: expected, version: originals[1]!.version + 5 });
       expect(await here.call("doc.get", { name: LAYOUT_DOC })).toEqual(localBefore);
       expect((await sessionSnapshot(socket)).workspaces.find((workspace) => workspace.workspace_id === "scoped-space")?.label).toBe("Remote renamed");
+      expect((await sessionSnapshot(socket)).workspaces.filter((workspace) => workspace.workspace_id.startsWith("scoped-")).map((workspace) => workspace.workspace_id)).toEqual(["scoped-other-space", "scoped-space"]);
     } finally {
       for (const [index, connection] of [here, lab].entries()) {
         const current = await connection.call("doc.get", { name: LAYOUT_DOC });

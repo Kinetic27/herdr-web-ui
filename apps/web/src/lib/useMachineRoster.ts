@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import type { DevicePairedEvent, DeviceRemovedEvent, Machine, MachineEvent, PendingKey, RelayPairingRequest, RemotePairingRequest } from "../../../../packages/protocol/machines.ts";
 import type { ServerMessage } from "../../../../packages/protocol/protocol.ts";
 import { useDesktopRoster } from "./account/useDesktopRoster.ts";
-import { ApiError, authenticate, fetchMachines, observePaneSessions, paneSessionEvents, paneSessionsMoving, verifySourceBoot } from "./api.ts";
+import { ApiError, authenticate, fetchMachines, fetchSession, observePaneSessions, paneSessionEvents, paneSessionsMoving, verifySourceBoot } from "./api.ts";
 import { passingFolder, recentDirectories } from "./recent-directories.ts";
 import { keepRosterFeed } from "./rosterFeed.ts";
 import { MachineSessionRegistry } from "./machineSession.ts";
@@ -201,7 +201,7 @@ export function useRosterLoader({ locked, healthFailing, rosterIn, setMachines, 
     polling.current?.(true);
   }, [locked]);
   const loadRef = useRef<() => Promise<void>>(async () => {});
-  const [reorderCoordinator] = useState(() => new ReorderCoordinator({ verify: verifySourceBoot, onSettled: () => void loadRef.current() }));
+  const [reorderCoordinator] = useState(() => new ReorderCoordinator({ verify: verifySourceBoot, read: fetchSession, onSettled: () => void loadRef.current() }));
   // the PCs whose pushed compact roster could not be read: the next full read gives their rows
   const recovery = useRef(new Set<string>());
   const read = useCallback(async (full: boolean) => {

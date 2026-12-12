@@ -66,6 +66,7 @@ export interface AppActionInputs {
   setWorktreeFor: ReturnType<typeof useNewSessionState>["setWorktreeFor"];
   tabStripMounted: boolean;
   appLayout: ReturnType<typeof appLayoutOf>;
+  appLayoutOn: (machineId: string) => ReturnType<typeof appLayoutOf>;
   requestRename: ReturnType<typeof useRenameRequest>["requestRename"];
   requestCloseTab: ReturnType<typeof useRenameRequest>["requestRename"];
   selectionRef: ReturnType<typeof useSelectionMark>["selectionRef"];
@@ -107,7 +108,7 @@ export interface AppActionInputs {
 export function useAppActions({
   selectPane, snapshotRef, selectedPaneId, selectedMachineId, selectedPane, reorderCoordinator, load, settings, updateSettings, resolvedTheme, setView, view,
   terminalPeek, endPeek, setDrawerOpen, setSidebarCollapsed, openSidebarFilter, paneControls, paneActionsRef, setNewSessionMachineId, setNewTab, setNewSessionOpen,
-  setSessionHistory, setWorktreeFor, tabStripMounted, appLayout, requestRename, requestCloseTab, selectionRef, movingPanes, selectTarget, selectTargetRef, picks,
+  setSessionHistory, setWorktreeFor, tabStripMounted, appLayout, appLayoutOn, requestRename, requestCloseTab, selectionRef, movingPanes, selectTarget, selectTargetRef, picks,
   machinesRef, followPaneMove, moveRefused, layoutRefused, openPalette, lenses, setFindRequest, setSettingsSection, setSettingsOpen, setUpdateRemote, addPcFocusReturn,
   setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, selectedSearchable,
   requestSearch, split, soloSlot, guideShown, paneLocked
@@ -304,7 +305,7 @@ export function useAppActions({
       openSidebarFilter,
       sortWorkspacesByName: auth?.role === "watch" ? null : (machineId) => {
         const roster = machinesRef.current.find((machine) => machine.id === machineId);
-        if (roster?.snapshot == null || roster.state !== "connected" || roster.view_only === true) return;
+        if (roster?.snapshot == null || roster.state !== "connected" || roster.view_only === true || !appLayoutOn(machineId).reorder) return;
         sortWorkspacesByName(reorderCoordinator, machineId, roster.snapshot.workspaces, pinnedWorkspaceIds(currentSidebarPins(), machineId), (move) => moveWorkspace(move.workspaceId, move.insertIndex, machineId))
           .catch((err: unknown) => moveRefused(err));
       },
@@ -328,7 +329,7 @@ export function useAppActions({
       renameTabOf: auth?.role === "watch" || guideShown ? null : askTabOf(requestRename),
       closeTabOf: auth?.role === "watch" || guideShown ? null : askTabOf(requestCloseTab),
     }),
-    [closeOffered, tabCloseOffered, requestCloseTab, requestRename, auth?.role, guideShown, revealFiles, canReopenPanel, reopenClosedPanel, selectPane, selectTarget, selectedPaneId, selectedPane?.own_tab, selectedMachineId, appLayout, reorderCoordinator, tabStripMounted, setView, view, terminalPeek, endPeek, updateSettings, resolvedTheme, canSignOut, lock, bell.run, enableNotifications, load, layoutRefused, moveRefused, lenses, openSidebarFilter, selectedSearchable, requestSearch, split, soloSlot, settings.webLinks, settings.sidebarBackgroundWorkspaces, openWebPage],
+    [closeOffered, tabCloseOffered, requestCloseTab, requestRename, auth?.role, guideShown, revealFiles, canReopenPanel, reopenClosedPanel, selectPane, selectTarget, selectedPaneId, selectedPane?.own_tab, selectedMachineId, appLayout, appLayoutOn, reorderCoordinator, tabStripMounted, setView, view, terminalPeek, endPeek, updateSettings, resolvedTheme, canSignOut, lock, bell.run, enableNotifications, load, layoutRefused, moveRefused, lenses, openSidebarFilter, selectedSearchable, requestSearch, split, soloSlot, settings.webLinks, settings.sidebarBackgroundWorkspaces, openWebPage],
   );
   return actions;
 }

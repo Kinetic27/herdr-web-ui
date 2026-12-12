@@ -97,9 +97,9 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
   const agentTree = showsWorkspaceTree(settings);
   const machineId = useMachineId();
   const pressPane = useContext(PanePressContext);
-  // what the PC's herdr answers for its workspaces (lib/machineContext.tsx): herdr-core has no worktrees, and
-  // renames and reorders them only where Ovis keeps its layout
-  const { rename: renameOffered, move: moveOffered, arrange, worktrees: worktreesOffered } = useAppLayout();
+  // The PC's names and workspace order may be shared with the Herdr app (lib/machineContext.tsx),
+  // independently of pane moves, pane arrangement and worktree actions.
+  const { rename: renameOffered, move: moveOffered, reorder: reorderOffered, worktrees: worktreesOffered } = useAppLayout();
   const activity = useSidebarActivity();
   const { closeWorkspace, listWorktrees, moveWorkspace, readWorktreeInventory, removeWorktree, renameWorkspace } = useMachineApi();
   const historyOffered = useSessionHistoryOffered(online);
@@ -535,8 +535,9 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
   };
 
   const onDrop = (event: DragEvent<HTMLElement>, targetWorkspaceId: string): void => {
-    // a move waits until the filter is cleared, also one dragged in from another window; the Herdr app's order is its own
-    if (filtered !== null || !arrange) return;
+    // a move waits until the filter is cleared, also one dragged in from another window; an order the PC does not
+    // offer to Ovis stays where herdr put it
+    if (filtered !== null || !reorderOffered) return;
     event.preventDefault();
     let payload: { machine_id?: string; workspace_id?: string };
     try { payload = JSON.parse(event.dataTransfer.getData("application/x-herdr-workspace")); } catch { return; }
@@ -605,7 +606,7 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
 
   const touchHandlers = useRef<Parameters<typeof watchTouchReorder>[1] | null>(null);
   touchHandlers.current = {
-    canLift: (id) => editingWorkspaceId !== id && !fixedIds.has(id) && !stillIds.has(id) && filtered === null && arrange,
+    canLift: (id) => editingWorkspaceId !== id && !fixedIds.has(id) && !stillIds.has(id) && filtered === null && reorderOffered,
     onLift: (id) => { setMenu(null); setTouchDrag({ source: id, over: id }); },
     onOver: (id) => setTouchDrag((current) => current && { ...current, over: id }),
     onDrop: (id, target) => {
@@ -645,7 +646,7 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
   })();
 
   const onRowKeyDown = (event: KeyboardEvent<HTMLDivElement>, workspaceId: string): void => {
-    if (filtered !== null || !arrange || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    if (filtered !== null || !reorderOffered || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
     event.preventDefault();
     moveVisible(workspaceId, event.key === "ArrowUp" ? -1 : 1);
   };
@@ -745,7 +746,7 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
     const editingWorkspace = editingWorkspaceId === workspace.workspace_id;
     // a row that cannot move still drags its pane into half of the pane area; on herdr-core only the move is off
     const placed = fixedIds.has(workspace.workspace_id) || stillIds.has(workspace.workspace_id) || filtered !== null;
-    const fixed = placed || !arrange;
+    const orderFixed = placed || !reorderOffered;
     const filterNote = context && selected ? <span className="sidebar-filter-note">{t("Selected")}</span> : null;
     const menuOpen = menu?.workspace.workspace_id === workspace.workspace_id;
     const contentsId = `${rosterId}-worktrees-${encodeURIComponent(workspace.workspace_id)}`;
@@ -783,8 +784,8 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
           draggable={!coarsePointer && !editingWorkspace && !placed}
           onDragStart={(event) => { if (!editingWorkspace) onDragStart(event, workspace.workspace_id, pane.pane_id); }}
           onDragEnd={() => setDragWorkspaceId(null)}
-          aria-keyshortcuts={fixed ? undefined : "Alt+ArrowUp Alt+ArrowDown"}
-          aria-description={fixed ? undefined : `${t("Reorder workspace {name}", { name: workspace.label })} · ${t("Drag to reorder · Alt+↑/↓")}`}
+          aria-keyshortcuts={orderFixed ? undefined : "Alt+ArrowUp Alt+ArrowDown"}
+          aria-description={orderFixed ? undefined : `${t("Reorder workspace {name}", { name: workspace.label })} · ${t("Drag to reorder · Alt+↑/↓")}`}
           data-pane={pane.pane_id}
           aria-current={selected ? "true" : undefined}
           aria-expanded={foldable ? !agentsAway : undefined}

@@ -2,7 +2,7 @@ import type { LogoutWarning, PaneInfo, SessionSnapshot } from "../protocol/proto
 import { type HcConnection, HcError, type HelloInfo } from "./connection.ts";
 import type { DocGetResult, Terminal } from "./hc-api.generated.ts";
 import { AdapterError } from "./errors.ts";
-import { renameAppLayout } from "./app-layout.ts";
+import { appLayoutEditable, editAppLayout, renameAppLayout } from "./app-layout.ts";
 import { foreignLayout, leaves, neighbour, OVIS_LAYOUT_DOC, type OvisLayout, type PaneDirection, resizeLeaf, setRatio, type SplitDirection, splitLeaf, swapLeaves, type TabLayout } from "./layout-doc.ts";
 import { buildSnapshot, type CoreHost, type FirstTurn, type HcTerminal, keptLayout, LAYOUT_DOC, OTHER_WORKSPACE_ID, PANE_NAME_LABEL, SEEN_LABEL, type SessionOf, SPACE_LABEL, statusTimeSupported, TAB_LABEL, TAB_NAME_LABEL, WORKSPACE_NAME_LABEL } from "./snapshot.ts";
 import { labeledWorktree, WORKTREE_LABEL } from "./worktrees.ts";
@@ -340,8 +340,8 @@ export interface NewShell { cwd?: string | undefined; env?: Record<string, strin
 type EndResult = { terminal: string; step: "removed" } | { terminal: string; step: "kill" | "rm"; error: unknown };
 
 /**
- * The layout writer on a core: owned names are labels, while native workspace/tab names are shared
- * document fields. Owned order, splits and zoom stay in ovis-layout (docs/herdr-core-layout.md). Each operation
+ * The layout writer on a core: owned names are labels, while native workspace/tab names and order
+ * are shared document fields. Owned order, splits and zoom stay in ovis-layout (docs/herdr-core-layout.md). Each operation
  * reads the core afresh, so whether Ovis keeps the layout is decided on every call, and throws an
  * AdapterError, in herdr's codes, for what it refuses.
  */
@@ -511,20 +511,50 @@ export class LayoutStore {
 
   /** A tab moved within its workspace (tabOrderEdit); answers the workspace it is in. */
   async moveTab(tabId: string, insertIndex: unknown): Promise<{ changed: boolean; reason: string | null; workspace: string }> {
-    const shown = await this.ownLayout();
+    const view = await this.options.snapshot();
+    const shown = view.shown;
     const tab = shown.tabs.find((candidate) => candidate.tab_id === tabId);
     if (!tab) throw new AdapterError("tab_not_found", `tab ${tabId} not found`);
     const siblings = shown.tabs.filter((candidate) => candidate.workspace_id === tab.workspace_id).map((candidate) => candidate.tab_id);
+    if (!view.own) return { changed: await this.moveShared(view, { workspace: tab.workspace_id, tab: tabId }, siblings, insertIndex), reason: null, workspace: tab.workspace_id };
     return { ...await this.edit(tabOrderEdit(tab.workspace_id, tabId, siblings, insertIndex)), workspace: tab.workspace_id };
   }
 
   /** A workspace moved among the workspaces (workspaceOrderEdit); Other terminals stays last. */
   async moveWorkspace(workspaceId: string, insertIndex: unknown): Promise<{ changed: boolean; reason: string | null }> {
     if (workspaceId === OTHER_WORKSPACE_ID) throw new AdapterError("unsupported", "Other terminals stays last");
-    const shown = await this.ownLayout();
+    const view = await this.options.snapshot();
+    const shown = view.shown;
     if (!shown.workspaces.some((candidate) => candidate.workspace_id === workspaceId)) throw new AdapterError("workspace_not_found", `workspace ${workspaceId} not found`);
     const listed = shown.workspaces.map((candidate) => candidate.workspace_id);
+    if (!view.own) return { changed: await this.moveShared(view, { workspace: workspaceId }, listed, insertIndex), reason: null };
     return this.edit(workspaceOrderEdit(workspaceId, listed, insertIndex));
+  }
+
+  /** Freeze the original boundary as an ID anchor; a retry never interprets the old index again. */
+  private async moveShared(view: LayoutView, target: { workspace: string; tab?: string }, shown: readonly string[], boundary: unknown): Promise<boolean> {
+    const document = view.appDocument;
+    if (!appLayoutEditable(document.value)) throw new AdapterError("unsupported", "this shared layout cannot be safely edited");
+    const id = target.tab ?? target.workspace;
+    const original = target.tab === undefined ? document.value.spaces : document.value.spaces.find((space) => space.id === target.workspace)?.tabs;
+    if (!original?.some((item) => item.id === id)) throw new AdapterError("unsupported", "this target is not an entry of the shared layout");
+    const ordered = new Set(original.map((item) => item.id));
+    const anchor = anchorOf(shown, id, boundary, ordered);
+    const visible = shown.filter((item) => ordered.has(item));
+    const noop = (visible[visible.indexOf(id) + 1] ?? null) === anchor;
+    const before = new Set(original.slice(0, original.findIndex((item) => item.id === id)).map((item) => item.id));
+    return editAppLayout(this.hc, document, (layout) => {
+      const items: { id: string }[] | undefined = target.tab === undefined ? layout.spaces : layout.spaces.find((space) => space.id === target.workspace)?.tabs;
+      const source = items?.findIndex((item) => item.id === id) ?? -1;
+      if (!items || source < 0 || (anchor !== null && !items.some((item) => item.id === anchor))) throw new HcError("conflict", "The shared layout source or anchor disappeared or moved to another workspace");
+      if (noop) return false;
+      // Insertions/deletions and moves on either side are independent; crossing an old sibling is not.
+      if (items.some((item, index) => item.id !== id && ordered.has(item.id) && (index < source) !== before.has(item.id))) throw new HcError("conflict", "The shared layout source moved elsewhere");
+      const next = moveBefore(items, id, anchor);
+      if (next.every((item, index) => item === items[index])) return false;
+      items.splice(0, items.length, ...next);
+      return true;
+    });
   }
 
   /**

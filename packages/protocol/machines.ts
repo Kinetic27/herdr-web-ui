@@ -336,13 +336,15 @@ export interface HerdrIdentity {
  * What a herdr-core PC lets Ovis do with its workspaces, tabs and splits. On a core no Herdr app
  * arranges (its `herdr-app` document was never written, as on the desktop app's own core) Ovis keeps
  * names and places in terminal labels (`rename`, `move` a one-pane tab to another workspace) and
- * splits, ratios, zoom, swap and order in its own `ovis-layout` document (`split`, `arrange`: only
+ * splits, ratios, zoom and swap in its own `ovis-layout` document (`split`, `arrange`: only
  * where the core writes documents). `worktrees`: Ovis runs git's worktree commands itself and opens
- * a checkout as a workspace it places. Where the Herdr app arranges them, they are the app's, and
- * none is offered.
+ * a checkout as a workspace it places. `reorder` is workspace/tab order, in `ovis-layout` on an own
+ * core or narrow shared-array edits where the Herdr app arranges them. Shared names and order can
+ * be offered without any pane arrangement. An absent flag means false, never another flag's value.
  */
 export interface HerdrCoreLayout {
   rename: boolean;
+  reorder: boolean;
   split: boolean;
   move: boolean;
   arrange: boolean;

@@ -304,7 +304,7 @@ export function CommandPalette({ open, initialQuery = "", onClose, machines, onS
   // the mode the zoom item names, never a toggle (lib/layoutMap.ts): herdr focuses the pane and
   // then sets the tab's flag, so a toggle on a pane other than the one shown alone would unzoom the tab
   const zoom = tabLayout !== undefined && selectedPaneId !== null ? zoomMode(tabLayout, selectedPaneId) : null;
-  const { rename: renameOffered, move: moveOffered, arrange: arrangeOffered, worktrees: worktreesOffered } = useAppLayout();
+  const { rename: renameOffered, reorder: reorderOffered, move: moveOffered, worktrees: worktreesOffered } = useAppLayout();
   const historyOffered = useSessionHistoryOffered(online);
   const splitPane = actions.splitPane;
   const zoomPane = actions.zoomPane;
@@ -317,7 +317,7 @@ export function CommandPalette({ open, initialQuery = "", onClose, machines, onS
   const worktreeHere = online && actions.openWorktree !== undefined && worktreesOffered && !watching && startsWorktrees;
   const historyHere = online && selectedPaneId !== null && historyOffered && !watching;
   // herdr's workspace order by name (App.tsx), on the open PC where Ovis arranges its workspaces and this device drives
-  const sortWorkspaces = online && !watching && arrangeOffered && (snapshot?.workspaces.length ?? 0) > 1 ? actions.sortWorkspacesByName : null;
+  const sortWorkspaces = online && !watching && reorderOffered && (snapshot?.workspaces.length ?? 0) > 1 ? actions.sortWorkspacesByName : null;
 
   const paletteActions = useMemo<PaletteAction[]>(() => [
     { id: "new", label: t("New workspace"), icon: MessageSquarePlus, shortcut: "new-session", run: actions.openNewSession },

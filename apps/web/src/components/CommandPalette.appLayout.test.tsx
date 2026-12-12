@@ -11,8 +11,12 @@ import { CommandPalette } from "./CommandPalette.tsx";
 
 const TUI = appLayoutOf({ version: "0.9.5", protocol: 22 });
 const APP_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core" });
-const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: true, move: true, arrange: true, worktrees: true } });
-const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: false, arrange: false, worktrees: false } });
+const OVIS_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: true, split: true, move: true, arrange: true, worktrees: true } });
+const NAMES_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: false, split: false, move: false, arrange: false, worktrees: false } });
+/** the app's own arrangement of names and order: it shares both, and leaves every pane operation to itself */
+const SHARED_ORDER_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false } });
+/** a core Ovis arranges panes on but whose order the Herdr app keeps: arrange is no order */
+const ARRANGE_ONLY_CORE = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: false, split: true, move: true, arrange: true, worktrees: false } });
 const workspace = (id: string, tabs: number): WorkspaceInfo =>
   ({ workspace_id: id, label: id, active_tab_id: `${id}:t1`, number: 1, tab_count: tabs, pane_count: tabs, focused: false, agent_status: "idle", worktree: null });
 const pane = (id: string, workspaceId: string, tabId: string): PaneInfo =>
@@ -131,6 +135,22 @@ describe("the command palette on a PC the Herdr app lays out", () => {
     expect(sorted).toEqual(["local"]);
   });
 
+  it("sorts a shared order and no arrangement: Sort workspaces follows reorder, never arrange", async () => {
+    const sorted: string[] = [];
+    const sorting = (offer: LayoutOffer) => actionsOf(offer, { sortWorkspacesByName: (machineId: string) => { sorted.push(machineId); } });
+    // a core the Herdr app arranges: Ovis shares its names and order, and the app keeps every pane operation
+    const listed = await rows(SHARED_ORDER_CORE, "p1", ">");
+    expect(listed).toContain("Rename tab");
+    for (const row of LAYOUT_ROWS.filter((row) => row !== "Rename tab")) expect(listed).not.toContain(row);
+    expect(await rows(SHARED_ORDER_CORE, "p1", ">sort workspaces", sorting(SHARED_ORDER_CORE), snapshot, true)).toEqual(["Sort workspaces by name"]);
+    // the arrangement alone is no order: a core whose panes Ovis arranges but whose order the app keeps lists no sort
+    expect(await rows(ARRANGE_ONLY_CORE, "p1", ">sort workspaces", sorting(ARRANGE_ONLY_CORE), snapshot, true)).toEqual([]);
+    expect(await rows(ARRANGE_ONLY_CORE, "p1", ">")).toContain("Zoom pane");
+    await rows(SHARED_ORDER_CORE, "p1", ">sort workspaces", sorting(SHARED_ORDER_CORE), snapshot, true);
+    await act(async () => { page.one<HTMLElement>('[class="menu-item-main"]').closest("button")!.click(); });
+    expect(sorted).toEqual(["local"]);
+  });
+
   it("lists a core PC's rename, split, zoom and move rows where Ovis keeps its layout", async () => {
     const listed = await rows(OVIS_CORE, "p1", ">");
     for (const row of LAYOUT_ROWS) expect(listed).toContain(row);
@@ -199,7 +219,7 @@ describe("the command palette on a PC the Herdr app lays out", () => {
   });
 
   it("lists rename and move but no split or zoom on a core that keeps no documents", async () => {
-    const named = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, split: false, move: true, arrange: false, worktrees: true } });
+    const named = appLayoutOf({ version: "0.1.17", protocol: 22, runtime: "herdr-core", layout: { rename: true, reorder: false, split: false, move: true, arrange: false, worktrees: true } });
     const listed = await rows(named, "p1", ">");
     expect(listed).toContain("Rename tab");
     for (const row of LAYOUT_ROWS.filter((row) => row !== "Rename tab")) expect(listed).not.toContain(row);
@@ -211,7 +231,7 @@ describe("the command palette on a PC the Herdr app lays out", () => {
     for (const row of LAYOUT_ROWS.filter((row) => row !== "Rename tab")) expect(listed).not.toContain(row);
     expect(listed).toContain("New workspace");
     expect(listed).toContain("New tab");
-    // a one-pane tab lists no move out where the app moves none, and the order is the app's to sort
+    // a one-pane tab lists no move out where the app moves none, and an order the app keeps is not Ovis's to sort
     expect(await rows(NAMES_ONLY_CORE, "p3", ">move tab")).toEqual([]);
     expect(await rows(NAMES_ONLY_CORE, "p1", ">sort workspaces", actionsOf(NAMES_ONLY_CORE, { sortWorkspacesByName: () => {} }), snapshot, true)).toEqual([]);
   });

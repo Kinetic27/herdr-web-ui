@@ -42,16 +42,16 @@ function named(layout: AppLayout, target: NameTarget): { row: AppSpace | AppTab;
 }
 
 /** One CAS conflict permits one fresh read and narrow reapply; unknown outcomes are never replayed. */
-async function editAppLayout(hc: Pick<HcConnection, "call" | "hello">, initial: DocGetResult, change: (layout: AppLayout) => boolean): Promise<void> {
+export async function editAppLayout(hc: Pick<HcConnection, "call" | "hello">, initial: DocGetResult, change: (layout: AppLayout) => boolean): Promise<boolean> {
   if (!(await hc.hello()).methods.includes("doc.set")) throw new AdapterError("unsupported", "this herdr-core keeps no documents Ovis can write");
   let document = initial;
   for (let attempt = 0; ; attempt++) {
     if (!appLayoutEditable(document.value) || !Number.isSafeInteger(document.version) || document.version < 0) throw new AdapterError("unsupported", "this shared layout cannot be safely edited");
     const value = structuredClone(document.value);
-    if (!change(value)) return;
+    if (!change(value)) return false;
     try {
       await hc.call("doc.set", { name: LAYOUT_DOC, value, version: document.version });
-      return;
+      return true;
     } catch (error) {
       if (!(error instanceof HcError && error.kind === "conflict" && attempt === 0)) throw error;
       document = await hc.call("doc.get", { name: LAYOUT_DOC });

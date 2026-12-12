@@ -274,21 +274,22 @@ describe("herdr-core adapter", () => {
 
   it("says it is herdr-core, so the browser offers only what herdr-core can do", async () => {
     const { socket } = await setup([terminal("t1")]);
-    expect(await ping(socket)).toEqual({ version: "0.1.14", protocol: 22, terminal_attach: true, runtime: "herdr-core", layout: { rename: false, split: false, move: false, arrange: false, worktrees: false } });
+    expect(await ping(socket)).toEqual({ version: "0.1.14", protocol: 22, terminal_attach: true, runtime: "herdr-core", layout: { rename: false, reorder: false, split: false, move: false, arrange: false, worktrees: false } });
   });
 
-  it("offers Ovis's own layout calls where it arranges the core, and a rename alone in a shared document it can edit safely", async () => {
+  it("offers Ovis's own layout calls where it arranges the core, and names and order in a shared document it can edit safely", async () => {
     const { socket } = await setup([terminal("t1")], { "doc.get": () => ({ value: null, version: 0 }) });
-    expect((await ping(socket)).layout).toEqual({ rename: true, split: false, move: true, arrange: false, worktrees: true });
+    // order is Ovis's own document there, which this core cannot write: no arrange, so no reorder
+    expect((await ping(socket)).layout).toEqual({ rename: true, reorder: false, split: false, move: true, arrange: false, worktrees: true });
     // splits, zoom and order need a core that writes documents, as its hello says
     const writes = await setup([terminal("t1")], { "doc.get": () => ({ value: null, version: 0 }), "doc.set": () => ({ version: 1 }) });
-    expect((await ping(writes.socket)).layout).toEqual({ rename: true, split: true, move: true, arrange: true, worktrees: true });
-    // the app arranges this core: its own document's names are the truth, and only a narrow edit of one is offered
+    expect((await ping(writes.socket)).layout).toEqual({ rename: true, reorder: true, split: true, move: true, arrange: true, worktrees: true });
+    // the app arranges this core: its own document's names and order are the truth, and only narrow edits of those are offered
     const shared = await setup([terminal("t1")], { "doc.get": () => ({ value: LAYOUT, version: 1 }), "doc.set": () => ({ version: 2 }) });
-    expect((await ping(shared.socket)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
+    expect((await ping(shared.socket)).layout).toEqual({ rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false });
     // the same document, on a core whose hello names no doc.set: nothing Ovis can write
     const noWrites = await setup([terminal("t1")], { hello: () => ({ methods: ["hello", "terminal.list", "terminal.get", "doc.get"] }), "doc.get": () => ({ value: LAYOUT, version: 1 }) });
-    expect((await ping(noWrites.socket)).layout).toEqual({ rename: false, split: false, move: false, arrange: false, worktrees: false });
+    expect((await ping(noWrites.socket)).layout).toEqual({ rename: false, reorder: false, split: false, move: false, arrange: false, worktrees: false });
   });
 
   it("answers herdr's session snapshot with the app's spaces over hc's terminals", async () => {
@@ -2566,6 +2567,74 @@ describe("herdr-core adapter, Ovis's layout document", () => {
     expect(shown.tabs.filter((tab) => tab.workspace_id === "A").map((tab) => tab.tab_id)).toEqual(["A2", "A1"]);
   });
 
+  /** the app's document as the tests below seed it: two spaces, one with three tabs, and fields Ovis does not model */
+  interface AppTab { id: string; [field: string]: unknown }
+  interface AppSpace { id: string; tabs: AppTab[]; [field: string]: unknown }
+  interface AppDoc { spaces: AppSpace[]; [field: string]: unknown }
+  const sharedOrder = (): AppDoc => ({ spaces: [
+    { id: "s1", name: "api", folder: "/srv/api", extra: { palette: "fictional-private" }, tabs: [
+      { id: "s1t1", name: "build", nativeOpaque: { keep: true }, root: { type: "row", id: "r1", children: [{ type: "block", id: "b1", content: { terminal: "t1" } }] } },
+      { id: "s1t2", name: "test", root: { type: "row", id: "r2", children: [{ type: "block", id: "b2", content: { terminal: "t2" } }] } },
+      { id: "s1t3", name: "docs", root: { type: "row", id: "r3", children: [{ type: "block", id: "b3", content: { terminal: "t3" } }] } },
+    ] },
+    { id: "s2", name: "ops", tabs: [{ id: "s2t1", name: "infra", root: { type: "row", id: "r4", children: [{ type: "block", id: "b4", content: { terminal: "t4" } }] } }] },
+  ], unmodeledRoot: { keep: true } });
+  const sharedTerminals = () => [labeled("t1", "s1", "s1t1"), labeled("t2", "s1", "s1t2"), labeled("t3", "s1", "s1t3"), labeled("t4", "s2", "s2t1")];
+
+  it("moves a tab and a workspace in the app's raw arrays at the boundary before removal, every other field as read", async () => {
+    const raw = sharedOrder();
+    const store = documents();
+    store.docs.set("herdr-app", { value: structuredClone(raw), version: 5 });
+    const { socket } = await core(sharedTerminals(), store);
+    expect((await ping(socket)).layout).toEqual({ rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false });
+    // herdr's boundary is before the source is taken out: s1t3 at index 2 dropped at 1 lands between s1t1 and s1t2
+    await herdrRpc("tab.move", { tab_id: "s1t3", insert_index: 1 }, socket);
+    const afterTab = structuredClone(raw);
+    afterTab.spaces[0]!.tabs = [raw.spaces[0]!.tabs[0]!, raw.spaces[0]!.tabs[2]!, raw.spaces[0]!.tabs[1]!];
+    expect(store.docs.get("herdr-app")).toEqual({ value: afterTab, version: 6 });
+    await herdrRpc("workspace.move", { workspace_id: "s2", insert_index: 0 }, socket);
+    const afterSpace = structuredClone(afterTab);
+    afterSpace.spaces = [afterTab.spaces[1]!, afterTab.spaces[0]!];
+    expect(store.docs.get("herdr-app")).toEqual({ value: afterSpace, version: 7 });
+    // exactly those two writes, of the app's document: Ovis's own layout is never made for a shared move
+    expect([store.writes, store.docs.get("ovis-layout")]).toEqual([[afterTab, afterSpace], undefined]);
+    // panes stay the app's: a split is refused and writes nothing, while order is offered
+    await expect(herdrRpc("pane.split", { target_pane_id: "t1", direction: "right" }, socket)).rejects.toMatchObject({ code: "unsupported" });
+    expect(store.writes).toHaveLength(2);
+  });
+
+  it("writes nothing for an order the app already shows, and re-applies the move once when another writer came first", async () => {
+    const raw = sharedOrder();
+    const store = documents();
+    store.docs.set("herdr-app", { value: structuredClone(raw), version: 5 });
+    const { socket } = await core(sharedTerminals(), store);
+    // s1t2 is already before s1t3, and s2 is already last: no visible order changes, so nothing is written
+    await herdrRpc("tab.move", { tab_id: "s1t2", insert_index: 2 }, socket);
+    await herdrRpc("workspace.move", { workspace_id: "s2", insert_index: 2 }, socket);
+    expect([store.writes, store.docs.get("herdr-app")]).toEqual([[], { value: raw, version: 5 }]);
+    // one recognized conflict: read the order once more and apply only this move, at the entry it goes before
+    const raced = documents(1);
+    raced.docs.set("herdr-app", { value: structuredClone(raw), version: 5 });
+    const second = await core(sharedTerminals(), raced);
+    await herdrRpc("tab.move", { tab_id: "s1t3", insert_index: 0 }, second.socket);
+    const expected = structuredClone(raw);
+    expected.spaces[0]!.tabs = [raw.spaces[0]!.tabs[2]!, raw.spaces[0]!.tabs[0]!, raw.spaces[0]!.tabs[1]!];
+    expect([raced.writes.length, raced.docs.get("herdr-app")]).toEqual([2, { value: expected, version: 7 }]);
+  });
+
+  it("refuses a move whose source another writer moved across, keeping that writer's order and writing nothing of its own", async () => {
+    const raw = sharedOrder();
+    // the other writer moves s1t3 from after the source s1t2 to before it while this move's first write is refused
+    const crossing = structuredClone(raw);
+    crossing.spaces[0]!.tabs = [raw.spaces[0]!.tabs[2]!, raw.spaces[0]!.tabs[0]!, raw.spaces[0]!.tabs[1]!];
+    const raced = documents(1, (docs) => docs.set("herdr-app", { value: structuredClone(crossing), version: docs.get("herdr-app")!.version + 1 }));
+    raced.docs.set("herdr-app", { value: structuredClone(raw), version: 5 });
+    const { socket } = await core(sharedTerminals(), raced);
+    // the one recognized conflict is re-applied, finds the source's old sibling across it, and refuses: no write of ours lands
+    await expect(herdrRpc("tab.move", { tab_id: "s1t2", insert_index: 0 }, socket)).rejects.toMatchObject({ code: "conflict" });
+    expect([raced.writes.length, raced.docs.get("herdr-app")]).toEqual([1, { value: crossing, version: 7 }]);
+  });
+
   it("drops a closed pane from its tab and adds one labeled into it from elsewhere to its right", async () => {
     const { socket, terminals } = await core([labeled("t1")]);
     await herdrRpc("pane.split", { target_pane_id: "t1", direction: "down" }, socket);
@@ -2602,7 +2671,8 @@ describe("herdr-core adapter, Ovis's layout document", () => {
     const foreign = documents();
     foreign.docs.set("ovis-layout", { value: { schema: 2 }, version: 3 });
     const refused = await core([labeled("t1")], foreign);
-    expect((await ping(refused.socket)).layout).toEqual({ rename: true, split: false, move: true, arrange: false, worktrees: true });
+    // the layout is Ovis's own, but a newer Ovis wrote it: no arrange, and no shared order either
+    expect((await ping(refused.socket)).layout).toEqual({ rename: true, reorder: false, split: false, move: true, arrange: false, worktrees: true });
     await expect(herdrRpc("pane.split", { target_pane_id: "t1", direction: "down" }, refused.socket)).rejects.toMatchObject({ code: "unsupported" });
     expect(refused.terminals.map((held) => held.address)).toEqual(["t1"]);
     const busy = await core([labeled("t1")], documents(2));
@@ -2636,7 +2706,7 @@ describe("herdr-core adapter, Ovis's layout document", () => {
     const store = documents();
     store.docs.set("herdr-app", { value: structuredClone(raw), version: 3 });
     const { socket, cores } = await core([labeled("t1", "s1", "s1t1"), labeled("t2", "s1", "s1t1")], store);
-    expect((await ping(socket)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
+    expect((await ping(socket)).layout).toEqual({ rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false });
     // the snapshot is the same view as before: the raw document stays inside the adapter
     const shown = await sessionSnapshot(socket);
     expect(shown.workspaces.map((workspace) => [workspace.workspace_id, workspace.label])).toEqual([["s1", "api"]]);
@@ -2668,7 +2738,8 @@ describe("herdr-core adapter, Ovis's layout document", () => {
     const malformed = documents();
     malformed.docs.set("herdr-app", { value: { spaces: [{ id: "s1", name: 4, tabs: [{ id: "s1t1", name: "main", root: { type: "row", id: "r", children: [{ type: "block", id: "b1", content: { terminal: "t1" } }] } }] }] }, version: 2 });
     const broken = await core([labeled("t1", "s1", "s1t1")], malformed);
-    expect((await ping(broken.socket)).layout).toEqual({ rename: false, split: false, move: false, arrange: false, worktrees: false });
+    // a document Ovis cannot edit safely is not reordered either: reorder never falls back to arrange
+    expect((await ping(broken.socket)).layout).toEqual({ rename: false, reorder: false, split: false, move: false, arrange: false, worktrees: false });
     await expect(workspaceRename("s1", "deploy", broken.socket)).rejects.toMatchObject({ code: "unsupported" });
     expect([malformed.writes, malformed.docs.get("herdr-app")!.version]).toEqual([[], 2]);
     // the same valid document on a core that names no doc.set in its hello
@@ -2678,7 +2749,7 @@ describe("herdr-core adapter, Ovis's layout document", () => {
       ...store.handlers,
       hello: () => ({ methods: ["hello", "terminal.list", "terminal.get", "doc.get"] }),
     });
-    expect((await ping(socket)).layout).toEqual({ rename: false, split: false, move: false, arrange: false, worktrees: false });
+    expect((await ping(socket)).layout).toEqual({ rename: false, reorder: false, split: false, move: false, arrange: false, worktrees: false });
     await expect(tabRename("s1t1", "release", socket)).rejects.toMatchObject({ code: "unsupported" });
     expect([store.writes, store.docs.get("herdr-app")!.version]).toEqual([[], 1]);
   });
@@ -2987,7 +3058,7 @@ describe("another machine of the core, as its own PC (#2497)", () => {
         return { version: 2 };
       },
     }, undefined, "lab");
-    expect((await ping(socket)).layout).toEqual({ rename: true, split: false, move: false, arrange: false, worktrees: false });
+    expect((await ping(socket)).layout).toEqual({ rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false });
     await workspaceRename("lab-s1", "deployed", socket);
     // the write is that machine's document, at the version it read, and names no shorter id of this core's own
     expect(writes).toEqual([{ name: "herdr-app", version: 1, on: "lab-id", value: { ...shared, spaces: [{ ...shared.spaces[0]!, name: "deployed" }] } }]);
@@ -3000,6 +3071,35 @@ describe("another machine of the core, as its own PC (#2497)", () => {
     }, undefined, "lab");
     await expect(workspaceRename("lab-s1", "deployed", moved.socket)).rejects.toMatchObject({ code: "connect_failed" });
     expect(moved.cores.flatMap((held) => held.calls).filter((call) => call.method !== "machine.list" && call.method !== "hello")).toEqual([]);
+  });
+
+  it("moves that machine's shared tab order through its permanent id, writing that machine's raw document and no other", async () => {
+    const shared = { spaces: [
+      { id: "lab-a", name: "lab work", folder: "/srv/lab", tabs: [
+        { id: "lab-a1", name: "one", root: { type: "row", id: "r1", children: [{ type: "block", id: "b1", content: { terminal: "t1" } }] } },
+        { id: "lab-a2", name: "two", root: { type: "row", id: "r2", children: [{ type: "block", id: "b2", content: { terminal: "t2" } }] } },
+      ] },
+      { id: "lab-b", name: "ops", tabs: [{ id: "lab-b1", name: "infra", root: { type: "row", id: "r3", children: [{ type: "block", id: "b3", content: { terminal: "t3" } }] } }] },
+    ] };
+    const writes: Record<string, unknown>[] = [];
+    const { socket } = await setup([
+      terminal("lab/t1", { labels: { "herdr.space": "lab-a", "herdr.tab": "lab-a1" } }),
+      terminal("lab/t2", { labels: { "herdr.space": "lab-a", "herdr.tab": "lab-a2" } }),
+      terminal("lab/t3", { labels: { "herdr.space": "lab-b", "herdr.tab": "lab-b1" } }),
+    ], {
+      "doc.get": (params) => ({ value: params["name"] === "herdr-app" ? shared : { schema: 1, workspaces: [] }, version: 1 }),
+      "doc.set": (params) => {
+        writes.push(params);
+        return { version: 2 };
+      },
+    }, undefined, "lab");
+    expect((await ping(socket)).layout).toEqual({ rename: true, reorder: true, split: false, move: false, arrange: false, worktrees: false });
+    // herdr's boundary before removal: lab-a2 goes before lab-a1, and this machine's tab of lab-b keeps its place
+    await herdrRpc("tab.move", { tab_id: "lab-a2", insert_index: 0 }, socket);
+    const expected = structuredClone(shared);
+    expected.spaces[0]!.tabs = [shared.spaces[0]!.tabs[1]!, shared.spaces[0]!.tabs[0]!];
+    // the write is that machine's document at the version read, under its permanent id, and never this core's own
+    expect(writes).toEqual([{ name: "herdr-app", version: 1, on: "lab-id", value: expected }]);
   });
 
   it("reaches each terminal by its address on the core, and starts a new one there", async () => {

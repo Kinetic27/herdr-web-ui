@@ -102,6 +102,7 @@ interface PcOrder {
   chain: Promise<void>;
   failed: boolean;
   waiters: { generation: number; resolve: (ids: string[]) => void; reject: (error: Error) => void }[];
+  reading: { generation: number; reject: (error: Error) => void } | null;
   gone: boolean;
   check: { key: string; abort: AbortController; candidate: OrderRead | null; updated: boolean } | null;
   /** the server lifetime the last answered verification was asked about: asking again would spend the PC's interval for nothing */
@@ -114,7 +115,7 @@ export class ReorderCoordinator {
   private changes = 0;
   private loads = 0;
 
-  constructor(private options: { verify?: SourceProofQuery; onSettled?: (machineId: string) => void } = {}) {}
+  constructor(private options: { verify?: SourceProofQuery; read?: (machineId: string) => Promise<NonNullable<OrderRosterEntry["snapshot"]>>; onSettled?: (machineId: string) => void } = {}) {}
 
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   version = (): number => this.changes;
@@ -122,7 +123,7 @@ export class ReorderCoordinator {
   private pc(id: string): PcOrder {
     let pc = this.pcs.get(id);
     if (!pc) {
-      pc = { shown: null, last: null, generation: 0, pending: new Set(), desired: null, hold: null, floors: new Map(), protectedEpoch: null, guard: null, retired: new Set(), receipts: 0, chain: Promise.resolve(), failed: false, waiters: [], gone: false, check: null, answered: null };
+      pc = { shown: null, last: null, generation: 0, pending: new Set(), desired: null, hold: null, floors: new Map(), protectedEpoch: null, guard: null, retired: new Set(), receipts: 0, chain: Promise.resolve(), failed: false, waiters: [], reading: null, gone: false, check: null, answered: null };
       this.pcs.set(id, pc);
     }
     return pc;
@@ -156,6 +157,11 @@ export class ReorderCoordinator {
     pc.gone = true;
     this.invalidateCheck(pc);
     if (pc.hold) pc.hold.restart = undefined;
+    if (pc.reading) {
+      pc.pending.delete(pc.reading.generation);
+      pc.reading.reject(new Error("This PC was removed"));
+      pc.reading = null;
+    }
     for (const waiter of pc.waiters.splice(0)) { pc.pending.delete(waiter.generation); waiter.reject(new Error("This PC was removed")); }
     if (pc.pending.size === 0) { pc.hold = null; pc.desired = null; }
   }
@@ -304,8 +310,30 @@ export class ReorderCoordinator {
     return run.then(() => this.settle(machineId, pc, generation, null), (error: unknown) => this.settle(machineId, pc, generation, error));
   }
 
-  private qualifiedBase(machineId: string, pc: PcOrder, generation: number): Promise<string[]> {
-    if (pc.gone) return Promise.reject(new Error("This PC was removed"));
+  private async qualifiedBase(machineId: string, pc: PcOrder, generation: number): Promise<string[]> {
+    if (pc.gone) throw new Error("This PC was removed");
+    // A failed answer may have followed an accepted move. A cached roster, even a fresh HTTP
+    // read of that cache, cannot establish which order the next intent must start from.
+    const read = this.options.read;
+    if (read) {
+      const started = this.loadStarted();
+      let snapshot: NonNullable<OrderRosterEntry["snapshot"]>;
+      try {
+        snapshot = await new Promise<NonNullable<OrderRosterEntry["snapshot"]>>((resolve, reject) => {
+          pc.reading = { generation, reject };
+          void read(machineId).then(resolve, reject);
+        });
+      } finally {
+        if (pc.reading?.generation === generation) pc.reading = null;
+      }
+      if (pc.gone) throw new Error("This PC was removed");
+      const evidence = evidenceOf(snapshot);
+      if (evidence && pc.retired.has(evidence.epoch)) throw new Error("Could not confirm the PC's workspace order");
+      this.full(machineId, snapshot, { kind: "load", started });
+    } else {
+      this.options.onSettled?.(machineId);
+      throw new Error("Could not confirm the PC's workspace order");
+    }
     const sent = pc.hold?.sent;
     if (sent !== undefined) this.recheck(machineId, pc, sent);
     if (!pc.check && pc.last && this.qualifies(pc, pc.last.evidence)) return Promise.resolve(pc.last.ids);
